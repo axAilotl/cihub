@@ -16,7 +16,7 @@
 \* The code that this model copies (scripts/tla-pins.sh): a change of it
 \* fails `mise run lint` until the model is read against it again.
 \* pin crates/mq-core/src/graph.rs fn insertion_index f0f7c79d62c5
-\* pin crates/mq-core/src/apply.rs region merge-succeeded-is-own ec148c73a55e
+\* pin crates/mq-core/src/apply.rs region merge-succeeded-is-own c8a77bb33630
 
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 

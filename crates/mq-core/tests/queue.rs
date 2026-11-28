@@ -647,9 +647,19 @@ fn a_merge_advances_target_head_before_the_push_webhook_arrives() {
     );
     assert!(group2.predecessor_ids.is_empty());
 
-    // When the push webhook for m1 arrives later, it is an idempotent no-op
-    // and does not restart PR 2.
+    // When the confirming push webhook for m1 arrives later, it is applied once
+    // without restarting PR 2 (preserving replay compatibility), and a duplicate
+    // redelivery is ignored.
     let pushed = w.fact(
+        user(),
+        EventKind::TargetPushed {
+            before: Some(base.clone()),
+            after: "m1".into(),
+            sender_id: None,
+        },
+    );
+    assert_eq!(pushed, Outcome::Applied);
+    let duplicate = w.fact(
         user(),
         EventKind::TargetPushed {
             before: Some(base),
@@ -657,7 +667,7 @@ fn a_merge_advances_target_head_before_the_push_webhook_arrives() {
             sender_id: None,
         },
     );
-    assert_eq!(pushed, Outcome::Ignored);
+    assert_eq!(duplicate, Outcome::Ignored);
     assert_eq!(w.item(2).unwrap().group_id, Some(group2_id));
     assert!(!decided_with(&w, Reason::ManualPushToTargetBranch));
     assert_replays(&w);
@@ -697,7 +707,7 @@ fn bisection_after_a_merge_uses_merged_sha_before_push_webhook_arrives() {
         );
     }
 
-    // Late push webhook for m1 does not restart the bisection halves.
+    // Late push webhook for m1 is applied once without restarting the bisection halves.
     let pushed = w.fact(
         user(),
         EventKind::TargetPushed {
@@ -706,7 +716,7 @@ fn bisection_after_a_merge_uses_merged_sha_before_push_webhook_arrives() {
             sender_id: None,
         },
     );
-    assert_eq!(pushed, Outcome::Ignored);
+    assert_eq!(pushed, Outcome::Applied);
     assert!(!decided_with(&w, Reason::ManualPushToTargetBranch));
     assert_replays(&w);
 }

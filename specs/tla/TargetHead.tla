@@ -19,8 +19,8 @@
 (***************************************************************************)
 \* The code that this model copies (scripts/tla-pins.sh): a change of it
 \* fails `mise run lint` until the model is read against it again.
-\* pin crates/mq-core/src/apply.rs fn target_pushed 03ef99b58a51
-\* pin crates/mq-core/src/apply.rs region merge-succeeded-is-own ec148c73a55e
+\* pin crates/mq-core/src/apply.rs fn target_pushed b283d046d9b4
+\* pin crates/mq-core/src/apply.rs region merge-succeeded-is-own c8a77bb33630
 \* pin crates/mergequeue/src/scheduler.rs region target-push-waits ac129f906ff4
 \* pin crates/mergequeue/src/repair.rs fn merge_in_flight 213da43850cc
 \* pin crates/mergequeue/src/repair.rs fn read_target c7921157b849
@@ -120,7 +120,7 @@ ApplyFact(kn, f) ==
         LET advances == f.sha \notin kn.recent /\ kn.head # f.sha /\ kn.head = f.parent
             parents == [kn.parents EXCEPT ![f.sha] = f.parent]
         IN IF advances
-           THEN [head |-> f.sha, recent |-> kn.recent \cup {kn.head}, own |-> kn.own,
+           THEN [head |-> f.sha, recent |-> kn.recent \cup {kn.head}, own |-> kn.own \cup {f.sha},
                  valid |-> kn.valid \cup {f.sha}, parents |-> parents]
            ELSE [kn EXCEPT !.own = kn.own \cup {f.sha}, !.parents = parents]
     ELSE Pushed(kn, None, f.sha)

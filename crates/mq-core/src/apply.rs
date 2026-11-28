@@ -412,9 +412,11 @@ fn apply_fact(snapshot: &mut Snapshot, event: &Event) -> Outcome {
                     };
                 if advances {
                     advance_own_head(snapshot, event, merged_sha);
-                } else {
-                    snapshot.target.own_shas.insert(merged_sha.clone());
                 }
+                // Keep merged_sha in own_shas until its confirming push arrives so
+                // the first push replays cleanly (including logs recorded before
+                // own-head advancement) while duplicate pushes remain ignored.
+                snapshot.target.own_shas.insert(merged_sha.clone());
             }
             if let (Outcome::Applied, Some(parent)) = (&outcome, parent) {
                 snapshot
@@ -559,7 +561,15 @@ fn target_pushed(
         return Outcome::Applied;
     }
 
-    if head == Some(after) || past(after) || (is_late && is_known_own) {
+    if head == Some(after) || past(after) {
+        return if is_known_own {
+            Outcome::Applied
+        } else {
+            Outcome::Ignored
+        };
+    }
+
+    if is_late && is_known_own {
         return Outcome::Ignored;
     }
 
