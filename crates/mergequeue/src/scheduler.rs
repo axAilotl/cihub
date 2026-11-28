@@ -402,7 +402,17 @@ impl Work<'_> {
                 // tla: begin target-push-waits
                 // The push of a merge of the queue may come before the fact
                 // of its merge: it waits for the merge job to end.
-                let own = snapshot.target.own_shas.contains(&after);
+                let own = snapshot.target.own_shas.contains(&after)
+                    || snapshot
+                        .target
+                        .head
+                        .as_ref()
+                        .is_some_and(|head| head.value == after)
+                    || snapshot
+                        .target
+                        .recent_heads
+                        .iter()
+                        .any(|head| head == &after);
                 if !own && merge_in_flight(conn, self.target.queue_id).await? {
                     return Ok(false);
                 }
