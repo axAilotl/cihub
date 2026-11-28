@@ -43,6 +43,9 @@ pub struct TestRun {
     /// What a member conflicts with, when the assembly ended on a merge
     /// conflict; `None` otherwise.
     pub conflict_culprit: Option<ConflictCulprit>,
+    /// The member PR whose merge into the test branch conflicted, when known.
+    #[serde(default)]
+    pub conflicting_pr: Option<u64>,
 }
 
 closed_enum! {

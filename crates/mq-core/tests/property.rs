@@ -10,7 +10,8 @@ mod common;
 
 use cihub_config::Setting;
 use cihub_domain::{
-    Actor, CheckConclusion, EventKind, JobError, PrState, Priority, RunId, RunStatus,
+    Actor, CheckConclusion, ConflictCulprit, EventKind, JobError, PrState, Priority, RunId,
+    RunStatus,
 };
 use cihub_mq_core::{Outcome, Snapshot, apply};
 use common::{World, head, settings};
@@ -73,6 +74,37 @@ fn live_prs(w: &World) -> Vec<u64> {
         .collect()
 }
 
+fn fail_conflict(w: &mut World, run: RunId, k: usize) {
+    let members: Vec<u64> = w
+        .snapshot
+        .runs
+        .get(&run)
+        .and_then(|r| w.snapshot.groups.get(&r.group_id))
+        .map(|g| {
+            g.item_ids
+                .iter()
+                .filter_map(|id| w.snapshot.items.get(id))
+                .map(|item| item.pr_number)
+                .collect()
+        })
+        .unwrap_or_default();
+    let (culprit, conflicting_pr) = match k % 3 {
+        0 => (None, None),
+        1 => (Some(ConflictCulprit::BaseBranch), pick(&members, k / 3)),
+        _ if members.len() >= 2 => {
+            let member_idx = 1 + (k / 3) % (members.len() - 1);
+            (
+                Some(ConflictCulprit::QueuePr {
+                    pr_number: members[0],
+                }),
+                Some(members[member_idx]),
+            )
+        }
+        _ => (Some(ConflictCulprit::BaseBranch), members.first().copied()),
+    };
+    w.fail_assembly_with(run, JobError::MergeConflict, culprit, conflicting_pr);
+}
+
 fn step(w: &mut World, action: &Action) {
     match *action {
         Action::Submit(pr, priority) => {
@@ -85,7 +117,7 @@ fn step(w: &mut World, action: &Action) {
         }
         Action::Conflict(k) => {
             if let Some(run) = pick(&runs(w, RunStatus::Assembling), k) {
-                w.fail_assembly(run, JobError::MergeConflict);
+                fail_conflict(w, run, k);
             }
         }
         Action::Report(k, ok) => {

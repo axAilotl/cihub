@@ -7924,3 +7924,682 @@ async fn a_running_check_waits_and_sync_finds_a_lost_pr(pool: PgPool) {
     );
     q.stop().await;
 }
+
+/// Immediately after a queue merge succeeds (before GitHub's `push` webhook is
+/// delivered), `queues.target_head_sha` and the next formed run already use the
+/// new `merged_sha`, and delivering the push webhook later causes no restart.
+#[sqlx::test(migrator = "cihub_store::MIGRATOR")]
+async fn a_merge_advances_the_target_head_before_its_push_webhook_arrives(pool: PgPool) {
+    let mut q = SimQueue::new(pool.clone()).await;
+    let sim = q.sim.clone();
+    let config = format!(
+        "version: 1\nqueues:\n  - branch: main\n    required_statuses: [{REQUIRED}]\n    \
+         direct_merge_mode: off\n    window:\n      floor: 1\n      ceiling: 1\n"
+    );
+    let main = target_repo(&sim, &[("a.txt", "a"), (".cihub.yaml", &config)]);
+
+    q.deliver().await;
+    q.settle().await;
+
+    let (_, head1) = open_pr_with(&sim, &main, 1, &[("f1.txt", Some("1"))]);
+    sim.report_check(&repo(), &head1, check(REQUIRED, true))
+        .unwrap();
+    let (_, head2) = open_pr_with(&sim, &main, 2, &[("f2.txt", Some("2"))]);
+    sim.report_check(&repo(), &head2, check(REQUIRED, true))
+        .unwrap();
+    sim.comment(&repo(), 1, &alice(), "/cihub merge").unwrap();
+    q.deliver().await;
+    q.settle().await;
+
+    let first_sha = q.runs_in_progress().await[0].1.clone();
+    sim.report_check(&repo(), &first_sha, check(REQUIRED, true))
+        .unwrap();
+    q.deliver().await;
+    q.settle().await;
+
+    // PR 1 has merged, and its push webhook is still sitting undelivered in `sim`.
+    let merged_sha = sim.branch(&repo(), "main").unwrap();
+    assert_ne!(merged_sha, main);
+
+    let delayed_deliveries = sim.take_deliveries();
+    let push_delivery = delayed_deliveries
+        .iter()
+        .find(|d| matches!(&d.event, ScmEvent::Pushed { branch, after: Some(a), .. } if branch == "main" && a == &merged_sha))
+        .expect("merge emitted a push webhook")
+        .clone();
+
+    let mut tx = begin_system(&pool).await.unwrap();
+    let projected_head: Option<String> =
+        sqlx::query_scalar("SELECT target_head_sha FROM queues WHERE id = $1")
+            .bind(queue().to_string())
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    drop(tx);
+    assert_eq!(projected_head.as_deref(), Some(merged_sha.as_str()));
+
+    // Submit PR 2 while PR 1's push webhook has NOT been delivered yet.
+    sim.comment(&repo(), 2, &alice(), "/cihub merge").unwrap();
+    q.deliver().await;
+    q.settle().await;
+
+    let (run2_id, test_sha2, prs2) = q.runs_in_progress().await.remove(0);
+    assert_eq!(prs2, vec![2]);
+
+    let mut tx = begin_system(&pool).await.unwrap();
+    let base_sha2: String = sqlx::query_scalar("SELECT base_sha FROM test_runs WHERE id = $1")
+        .bind(run2_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    drop(tx);
+
+    assert_eq!(
+        base_sha2, merged_sha,
+        "PR 2 must build on merged_sha, not stale pre-merge head"
+    );
+    assert!(
+        sim.file(&repo(), &test_sha2, "f1.txt", JobClass::Repair)
+            .await
+            .unwrap()
+            .is_some(),
+        "PR 2's test commit must contain merged PR 1"
+    );
+
+    // Now deliver PR 1's delayed push webhook; PR 2 must NOT be restarted.
+    q.sent += 1;
+    let id = format!("delivery-{}", q.sent);
+    q.deliveries
+        .lock()
+        .unwrap()
+        .insert(id.clone(), push_delivery.clone());
+    let mut tx = begin_system(&pool).await.unwrap();
+    let route = find_route(&mut tx, &push_delivery).await.unwrap();
+    let stored = Delivery {
+        delivery_id: id.clone(),
+        org_id: route.org_id,
+        connection_id: route.connection_id,
+        queue_id: route.queue_id,
+        event: "sim".into(),
+        payload: serde_json::json!({ "id": id }),
+        received_at: q.clock.now(),
+    };
+    store_delivery(&mut tx, &stored).await.unwrap();
+    tx.commit().await.unwrap();
+    q.wake().await;
+    q.settle().await;
+
+    let runs_after = q.runs_in_progress().await;
+    assert_eq!(runs_after.len(), 1);
+    assert_eq!(
+        runs_after[0].0, run2_id,
+        "delayed own push must not restart PR 2"
+    );
+
+    let mut tx = begin_system(&pool).await.unwrap();
+    let restarts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events
+         WHERE type = 'item.transitioned' AND payload->>'reason' = 'manual_push_to_target_branch'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    drop(tx);
+    assert_eq!(restarts, 0);
+
+    q.stop().await;
+}
+
+/// CIH-139 (`TargetHead.tla`, `ReadChecksAgain`): if a merge starts between
+/// `read_target`'s initial `merge_in_flight` check and the end of `branch_head`,
+/// `read_target` re-checks `merge_in_flight` before depositing `TargetPushed`.
+#[sqlx::test(migrator = "cihub_store::MIGRATOR")]
+async fn read_target_skips_giving_fact_when_a_merge_starts_during_branch_head(pool: PgPool) {
+    struct RacingScm {
+        inner: Arc<Sim>,
+        pool: PgPool,
+        now: OffsetDateTime,
+    }
+
+    impl cihub_scm::RepoCalls for RacingScm {
+        fn pull_requests<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            numbers: &'a [u64],
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Vec<cihub_scm::PrSnapshot>> {
+            self.inner.pull_requests(repo, numbers, class)
+        }
+        fn open_pull_requests<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            base_branch: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Vec<u64>> {
+            self.inner.open_pull_requests(repo, base_branch, class)
+        }
+        fn branch_head<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            branch: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Option<String>> {
+            let pool = self.pool.clone();
+            let now = self.now;
+            let fut = self.inner.branch_head(repo, branch, class);
+            Box::pin(async move {
+                // Simulate a merge job starting while `branch_head` is in flight.
+                let mut tx = begin_system(&pool).await.unwrap();
+                let merge = Job {
+                    idempotency_key: "merge_pr:cih139:1".into(),
+                    job_type: "merge_pr".into(),
+                    class: JobClass::Merge,
+                    org_id: Some(org()),
+                    connection: Some(connection()),
+                    queue_id: Some(queue()),
+                    payload: serde_json::json!({}),
+                    attempts: 0,
+                };
+                enqueue_job(&mut tx, &merge, now, now).await.unwrap();
+                tx.commit().await.unwrap();
+                fut.await
+            })
+        }
+        fn checks<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            sha: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Vec<CheckReport>> {
+            self.inner.checks(repo, sha, class)
+        }
+        fn required_checks<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            branch: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, RequiredChecks> {
+            self.inner.required_checks(repo, branch, class)
+        }
+        fn file<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            git_ref: &'a str,
+            path: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Option<String>> {
+            self.inner.file(repo, git_ref, path, class)
+        }
+        fn permission<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            user: &'a ScmUser,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Permission> {
+            self.inner.permission(repo, user, class)
+        }
+        fn is_ancestor<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            ancestor: &'a str,
+            descendant: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, bool> {
+            self.inner.is_ancestor(repo, ancestor, descendant, class)
+        }
+        fn pr_files<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            number: u64,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Vec<String>> {
+            self.inner.pr_files(repo, number, class)
+        }
+        fn unresolved_threads<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            number: u64,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Vec<String>> {
+            self.inner.unresolved_threads(repo, number, class)
+        }
+        fn set_branch<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            branch: &'a str,
+            sha: &'a str,
+            how: cihub_scm::BranchMove,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, ()> {
+            self.inner.set_branch(repo, branch, sha, how, class)
+        }
+        fn delete_branch<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            branch: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, ()> {
+            self.inner.delete_branch(repo, branch, class)
+        }
+        fn merge_into_branch<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            branch: &'a str,
+            sha: &'a str,
+            message: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, cihub_scm::MergeIntoRef> {
+            self.inner
+                .merge_into_branch(repo, branch, sha, message, class)
+        }
+        fn merge_pr<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            merge: &'a cihub_scm::PrMerge,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, String> {
+            self.inner.merge_pr(repo, merge, class)
+        }
+        fn set_status<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            status: &'a cihub_scm::StatusUpdate,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, ()> {
+            self.inner.set_status(repo, status, class)
+        }
+        fn create_comment<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            number: u64,
+            body: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, String> {
+            self.inner.create_comment(repo, number, body, class)
+        }
+        fn update_comment<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            comment_id: &'a str,
+            body: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, ()> {
+            self.inner.update_comment(repo, comment_id, body, class)
+        }
+        fn acknowledge_comment<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            comment_id: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, ()> {
+            self.inner.acknowledge_comment(repo, comment_id, class)
+        }
+        fn add_label<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            number: u64,
+            label: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, ()> {
+            self.inner.add_label(repo, number, label, class)
+        }
+        fn remove_label<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            number: u64,
+            label: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, ()> {
+            self.inner.remove_label(repo, number, label, class)
+        }
+        fn open_draft_pr<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            draft: &'a cihub_scm::DraftPr,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, u64> {
+            self.inner.open_draft_pr(repo, draft, class)
+        }
+        fn close_pr<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            number: u64,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, ()> {
+            self.inner.close_pr(repo, number, class)
+        }
+        fn check_setup<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            branch: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Vec<cihub_scm::SetupFinding>> {
+            self.inner.check_setup(repo, branch, class)
+        }
+        fn branch_rules_url(&self, repo: &RepoRef) -> Option<String> {
+            self.inner.branch_rules_url(repo)
+        }
+        fn pr_url(&self, repo: &RepoRef, number: u64) -> String {
+            self.inner.pr_url(repo, number)
+        }
+    }
+
+    impl cihub_scm::AppCalls for RacingScm {
+        fn recent_deliveries(
+            &self,
+            since: OffsetDateTime,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'_, Vec<cihub_scm::RecentDelivery>> {
+            self.inner.recent_deliveries(since, class)
+        }
+        fn redeliver<'a>(
+            &'a self,
+            attempt_id: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, ()> {
+            self.inner.redeliver(attempt_id, class)
+        }
+        fn installation<'a>(
+            &'a self,
+            external_id: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Option<cihub_scm::ScmInstallation>> {
+            self.inner.installation(external_id, class)
+        }
+        fn installations(
+            &self,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'_, Vec<cihub_scm::ScmInstallation>> {
+            self.inner.installations(class)
+        }
+        fn list_repos<'a>(
+            &'a self,
+            connection: &'a ConnectionRef,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Vec<cihub_scm::ScmRepo>> {
+            self.inner.list_repos(connection, class)
+        }
+        fn members<'a>(
+            &'a self,
+            connection: &'a ConnectionRef,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Vec<cihub_scm::ScmMember>> {
+            self.inner.members(connection, class)
+        }
+        fn account_profile<'a>(
+            &'a self,
+            connection: &'a ConnectionRef,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, cihub_scm::ScmAccountProfile> {
+            self.inner.account_profile(connection, class)
+        }
+        fn app_install_url(&self, class: JobClass) -> cihub_scm::ScmFuture<'_, String> {
+            self.inner.app_install_url(class)
+        }
+    }
+
+    impl cihub_scm::PersonCalls for RacingScm {
+        fn sign_in_url(&self, request: &cihub_scm::SignInRequest) -> Option<String> {
+            self.inner.sign_in_url(request)
+        }
+        fn sign_in<'a>(
+            &'a self,
+            code: &'a cihub_scm::SignInCode,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, (cihub_scm::SignedIn, cihub_scm::ScmPersonToken)> {
+            self.inner.sign_in(code, class)
+        }
+        fn refresh_person_token<'a>(
+            &'a self,
+            refresh: &'a SecretString,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, cihub_scm::ScmPersonToken> {
+            self.inner.refresh_person_token(refresh, class)
+        }
+        fn person_reach<'a>(
+            &'a self,
+            token: &'a SecretString,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, cihub_scm::ScmPersonReach> {
+            self.inner.person_reach(token, class)
+        }
+        fn person_permission<'a>(
+            &'a self,
+            token: &'a SecretString,
+            repo: &'a RepoRef,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Permission> {
+            self.inner.person_permission(token, repo, class)
+        }
+        fn person_role<'a>(
+            &'a self,
+            token: &'a SecretString,
+            person: &'a ScmUser,
+            account: &'a cihub_scm::ScmAccount,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, Option<MembershipRole>> {
+            self.inner.person_role(token, person, account, class)
+        }
+    }
+
+    seed(&pool).await;
+    let sim = Arc::new(Sim::new());
+    target_repo(&sim, &[("a.txt", "a")]);
+    let now = clock();
+    let scm: Arc<dyn cihub_scm::Scm> = Arc::new(RacingScm {
+        inner: Arc::clone(&sim),
+        pool: pool.clone(),
+        now,
+    });
+    let deliveries = Arc::new(Mutex::new(HashMap::new()));
+    let module = cihub_mergequeue::module(
+        pool.clone(),
+        scm,
+        translate(&deliveries),
+        "test".into(),
+        Arc::new(move || now),
+        None,
+    );
+    let mut executors = cihub_platform::Executors::default();
+    (module.executors)(&mut executors);
+
+    let mut tx = begin_system(&pool).await.unwrap();
+    let job = Job {
+        idempotency_key: "refresh_target:cih139:1".into(),
+        job_type: "refresh_target".into(),
+        class: JobClass::Repair,
+        org_id: Some(org()),
+        connection: Some(connection()),
+        queue_id: Some(queue()),
+        payload: serde_json::json!({}),
+        attempts: 0,
+    };
+    enqueue_job(&mut tx, &job, now, now).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let cancel = CancellationToken::new();
+    let worker = tokio::spawn(cihub_platform::run_worker(
+        pool.clone(),
+        "worker".into(),
+        Arc::new(executors),
+        move || now,
+        std::time::Duration::from_millis(20),
+        cancel.clone(),
+    ));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut tx = begin_system(&pool).await.unwrap();
+        let state: String =
+            sqlx::query_scalar("SELECT state::text FROM jobs WHERE idempotency_key = $1")
+                .bind("refresh_target:cih139:1")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        if state == "done" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "job state: {state}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    cancel.cancel();
+    worker.await.unwrap().unwrap();
+
+    let mut tx = begin_system(&pool).await.unwrap();
+    let facts: i64 = sqlx::query_scalar("SELECT count(*) FROM queue_inbox WHERE queue_id = $1")
+        .bind(queue().to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        facts, 0,
+        "read_target must drop its read when a merge starts during branch_head"
+    );
+}
+
+/// In batched mode, a PR conflicting directly with the target branch is evicted
+/// immediately without bisecting the clean members of the batch, while a PR
+/// conflicting only with an earlier batch member that fails CI is NOT evicted.
+#[sqlx::test(migrator = "cihub_store::MIGRATOR")]
+async fn batch_conflicts_evict_base_culprit_directly_and_preserve_member_conflicts(pool: PgPool) {
+    let mut q = SimQueue::new(pool.clone()).await;
+    let sim = q.sim.clone();
+    let config = format!(
+        "version: 1\nqueues:\n  - branch: main\n    strategy: batched\n    \
+         required_statuses: [{REQUIRED}]\n    direct_merge_mode: off\n    \
+         failure_budget:\n      retries: 0\n    batching:\n      enabled: true\n      \
+         size: 4\n      max_wait_minutes: 1\n"
+    );
+    let root = target_repo(&sim, &[("a.txt", "a"), (".cihub.yaml", &config)]);
+    let (pr1, head1) = open_pr_with(&sim, &root, 1, &[("f1.txt", Some("1"))]);
+    let (pr2, head2) = open_pr_with(&sim, &root, 2, &[("a.txt", Some("pr2"))]);
+    let (pr3, head3) = open_pr_with(&sim, &root, 3, &[("f3.txt", Some("3"))]);
+    let (pr4, head4) = open_pr_with(&sim, &root, 4, &[("f4.txt", Some("4"))]);
+    assert_eq!((pr1, pr2, pr3, pr4), (1, 2, 3, 4));
+    for h in [&head1, &head2, &head3, &head4] {
+        sim.report_check(&repo(), h, check(REQUIRED, true)).unwrap();
+    }
+
+    q.deliver().await;
+    q.settle().await;
+
+    // Submit PRs 1..=4 in deterministic order while all four are mergeable on `root`.
+    let main_conflict = sim
+        .commit(&repo(), &root, &[("a.txt", Some("main-edit"))])
+        .unwrap();
+    for pr in 1..=4 {
+        sim.comment(&repo(), pr, &alice(), "/cihub merge").unwrap();
+        q.deliver().await;
+        q.settle().await;
+    }
+
+    // Push the conflicting commit to `main` so the re-assembled batch hits a direct
+    // base-branch conflict on PR 2!
+    sim.push(&repo(), "main", &main_conflict, &bob()).unwrap();
+    q.deliver().await;
+    q.settle().await;
+
+    // Advance past batching max_wait_minutes so [1, 3, 4] immediately form a batch.
+    q.clock.advance(2);
+    q.wake().await;
+    q.settle().await;
+
+    let runs = q.runs_in_progress().await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].2, vec![1, 3, 4]);
+    sim.report_check(&repo(), &runs[0].1, check(REQUIRED, true))
+        .unwrap();
+    q.deliver().await;
+    q.settle().await;
+
+    assert_eq!(
+        current_items(&pool).await,
+        vec![
+            (1, "merged".into(), "merge_graph_merge".into()),
+            (2, "failed".into(), "start_test_run_merge_conflict".into()),
+            (3, "merged".into(), "merge_graph_merge".into()),
+            (4, "merged".into(), "merge_graph_merge".into()),
+        ]
+    );
+
+    let mut tx = begin_system(&pool).await.unwrap();
+    let bisections: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events
+         WHERE type = 'group.formed' AND payload->>'kind' = 'bisection'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    drop(tx);
+    assert_eq!(
+        bisections, 0,
+        "direct base conflict must evict PR 2 without bisecting the batch"
+    );
+
+    // Part 2: PR `pr5` and PR `pr7` conflict with EACH OTHER (not with `main`),
+    // and `pr5` fails CI; `pr7` must NOT be evicted and must merge alongside
+    // `pr6` and `pr8`.
+    let head_now = sim.branch(&repo(), "main").unwrap();
+    let (pr5, head5) = open_pr_with(&sim, &head_now, 5, &[("shared.txt", Some("5"))]);
+    let (pr6, head6) = open_pr_with(&sim, &head_now, 6, &[("f6.txt", Some("6"))]);
+    let (pr7, head7) = open_pr_with(&sim, &head_now, 7, &[("shared.txt", Some("7"))]);
+    let (pr8, head8) = open_pr_with(&sim, &head_now, 8, &[("f8.txt", Some("8"))]);
+    for h in [&head5, &head6, &head7, &head8] {
+        sim.report_check(&repo(), h, check(REQUIRED, true)).unwrap();
+    }
+    for pr in [pr5, pr6, pr7, pr8] {
+        sim.comment(&repo(), pr, &alice(), "/cihub merge").unwrap();
+        q.deliver().await;
+        q.settle().await;
+    }
+
+    for _ in 0..20 {
+        let runs = q.runs_in_progress().await;
+        if runs.is_empty() {
+            q.clock.advance(2);
+            q.wake().await;
+            q.settle().await;
+            if q.runs_in_progress().await.is_empty() {
+                break;
+            }
+            continue;
+        }
+        for (_, sha, _) in runs {
+            let contains_pr5 = sim
+                .file(&repo(), &sha, "shared.txt", JobClass::Repair)
+                .await
+                .unwrap()
+                .as_deref()
+                == Some("5");
+            sim.report_check(&repo(), &sha, check(REQUIRED, !contains_pr5))
+                .unwrap();
+        }
+        q.deliver().await;
+        q.settle().await;
+    }
+
+    let part2_prs = [
+        i64::try_from(pr5).unwrap(),
+        i64::try_from(pr6).unwrap(),
+        i64::try_from(pr7).unwrap(),
+        i64::try_from(pr8).unwrap(),
+    ];
+    let items: Vec<(i64, String, String)> = current_items(&pool)
+        .await
+        .into_iter()
+        .filter(|(pr, ..)| part2_prs.contains(pr))
+        .collect();
+    assert_eq!(
+        items,
+        vec![
+            (
+                part2_prs[0],
+                "failed".into(),
+                "test_run_required_status_failed".into()
+            ),
+            (part2_prs[1], "merged".into(), "merge_graph_merge".into()),
+            (part2_prs[2], "merged".into(), "merge_graph_merge".into()),
+            (part2_prs[3], "merged".into(), "merge_graph_merge".into()),
+        ]
+    );
+    q.stop().await;
+}

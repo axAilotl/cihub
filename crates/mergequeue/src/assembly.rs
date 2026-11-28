@@ -218,7 +218,7 @@ pub(crate) async fn required_statuses(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     /// The run fails with this error: a retry would not change it.
-    GiveUp(JobError, Option<ConflictCulprit>),
+    GiveUp(JobError, Option<ConflictCulprit>, Option<u64>),
     /// The SCM refused a call as not valid: the job tries again, at most
     /// [`ASSEMBLY_ATTEMPTS`] times.
     Transient(String),
@@ -233,7 +233,9 @@ pub(crate) enum Step {
 impl From<ScmError> for Step {
     fn from(err: ScmError) -> Self {
         match err {
-            ScmError::Forbidden(_) => Self::GiveUp(JobError::PermissionsBlockTestBranch, None),
+            ScmError::Forbidden(_) => {
+                Self::GiveUp(JobError::PermissionsBlockTestBranch, None, None)
+            }
             ScmError::Validation(_) | ScmError::NotFastForward => {
                 Self::Transient(error_chain(&err))
             }
@@ -244,7 +246,7 @@ impl From<ScmError> for Step {
 
 impl From<JobError> for Step {
     fn from(error: JobError) -> Self {
-        Self::GiveUp(error, None)
+        Self::GiveUp(error, None, None)
     }
 }
 
@@ -283,7 +285,7 @@ impl Assembly<'_> {
             Trigger::Push => None,
             Trigger::Inplace => {
                 warn!(trigger = "inplace", "trigger.unavailable");
-                return Err(Step::GiveUp(JobError::InvalidEvent, None));
+                return Err(Step::GiveUp(JobError::InvalidEvent, None, None));
             }
         };
 
@@ -339,19 +341,31 @@ impl Assembly<'_> {
             }
         }
 
-        for head in &request.members {
+        for (index, head) in request.members.iter().enumerate() {
+            let earlier = &request.members[..index];
             match self.merge(&temp, head).await? {
                 MergeIntoRef::Merged { sha } => current = sha,
                 // The head is already in the target: nothing to test.
                 MergeIntoRef::AlreadyContained => {
+                    let in_base = (request.predecessors.is_empty() && earlier.is_empty())
+                        || self
+                            .scm
+                            .is_ancestor(repo, &head.sha, &request.base_sha, self.class)
+                            .await?;
+                    let culprit = in_base.then_some(ConflictCulprit::BaseBranch);
                     return Err(Step::GiveUp(
                         JobError::MergeConflict,
-                        Some(ConflictCulprit::BaseBranch),
+                        culprit,
+                        Some(head.pr_number),
                     ));
                 }
                 MergeIntoRef::Conflict => {
-                    let culprit = self.culprit(&temp, head).await?;
-                    return Err(Step::GiveUp(JobError::MergeConflict, Some(culprit)));
+                    let culprit = self.culprit(&temp, head, earlier).await?;
+                    return Err(Step::GiveUp(
+                        JobError::MergeConflict,
+                        culprit,
+                        Some(head.pr_number),
+                    ));
                 }
             }
         }
@@ -382,12 +396,17 @@ impl Assembly<'_> {
     }
 
     /// What `member` conflicts with: the target branch when it does not merge
-    /// on `base_sha` alone, otherwise the first predecessor that does not
-    /// merge on `base_sha` plus the member.
-    async fn culprit(&self, temp: &str, member: &Head) -> Result<ConflictCulprit, ScmError> {
+    /// on `base_sha` alone, otherwise the first predecessor or earlier member
+    /// of the batch that does not merge on `base_sha` plus `member`.
+    async fn culprit(
+        &self,
+        temp: &str,
+        member: &Head,
+        earlier_members: &[Head],
+    ) -> Result<Option<ConflictCulprit>, ScmError> {
         let request = self.request;
-        if request.predecessors.is_empty() {
-            return Ok(ConflictCulprit::BaseBranch);
+        if request.predecessors.is_empty() && earlier_members.is_empty() {
+            return Ok(Some(ConflictCulprit::BaseBranch));
         }
 
         self.scm
@@ -401,18 +420,18 @@ impl Assembly<'_> {
             .await?;
 
         if self.merge(temp, member).await? == MergeIntoRef::Conflict {
-            return Ok(ConflictCulprit::BaseBranch);
+            return Ok(Some(ConflictCulprit::BaseBranch));
         }
 
-        for head in &request.predecessors {
+        for head in request.predecessors.iter().chain(earlier_members) {
             if self.merge(temp, head).await? == MergeIntoRef::Conflict {
-                return Ok(ConflictCulprit::QueuePr {
+                return Ok(Some(ConflictCulprit::QueuePr {
                     pr_number: head.pr_number,
-                });
+                }));
             }
         }
 
-        Ok(ConflictCulprit::BaseBranch)
+        Ok(None)
     }
 
     /// Opens the draft PR of the test branch, or finds the open one.
@@ -448,6 +467,7 @@ impl Assembly<'_> {
             Err(ScmError::NothingToCompare) => Err(Step::GiveUp(
                 JobError::MergeConflict,
                 Some(ConflictCulprit::BaseBranch),
+                None,
             )),
             Err(err) => Err(err.into()),
         }
@@ -462,16 +482,16 @@ fn give_up(
     step: Step,
     attempts: i32,
     elapsed: Duration,
-) -> Result<String, (JobError, Option<ConflictCulprit>)> {
+) -> Result<String, (JobError, Option<ConflictCulprit>, Option<u64>)> {
     // A retry of the attempt `MAX_ATTEMPTS` would make the job `dead`.
     let last = attempts >= MAX_ATTEMPTS;
     match step {
-        Step::GiveUp(error, culprit) => Err((error, culprit)),
+        Step::GiveUp(error, culprit, conflicting_pr) => Err((error, culprit, conflicting_pr)),
         Step::Wait(text) if !last => Ok(text),
         Step::Transient(text) if attempts < ASSEMBLY_ATTEMPTS && !last => Ok(text),
         Step::Passing(text) if elapsed < ASSEMBLY_WAIT && !last => Ok(text),
         Step::Wait(_) | Step::Transient(_) | Step::Passing(_) => {
-            Err((JobError::RetryExhausted, None))
+            Err((JobError::RetryExhausted, None, None))
         }
     }
 }
@@ -505,7 +525,7 @@ fn assembly_failed(
     attempts: i32,
     elapsed: Duration,
 ) -> Result<EventKind, Failure> {
-    let (error, conflict_culprit) = match give_up(step, attempts, elapsed) {
+    let (error, conflict_culprit, conflicting_pr) = match give_up(step, attempts, elapsed) {
         Ok(text) => return Err(Failure::retry(text)),
         Err(ended) => ended,
     };
@@ -520,6 +540,7 @@ fn assembly_failed(
         run_id,
         error,
         conflict_culprit,
+        conflicting_pr,
     })
 }
 
@@ -643,7 +664,7 @@ mod tests {
         assert!(retry(passing(), ASSEMBLY_ATTEMPTS + 3, minutes(14)));
         assert_eq!(
             give_up(passing(), 2, ASSEMBLY_WAIT),
-            Err((JobError::RetryExhausted, None))
+            Err((JobError::RetryExhausted, None, None))
         );
         // The last attempt before `dead` gives up in any case.
         assert!(retry(passing(), MAX_ATTEMPTS - 1, minutes(1)));
@@ -656,11 +677,15 @@ mod tests {
         ));
         assert_eq!(
             give_up(Step::Wait("predecessor".into()), MAX_ATTEMPTS, minutes(1)),
-            Err((JobError::RetryExhausted, None))
+            Err((JobError::RetryExhausted, None, None))
         );
         assert_eq!(
-            give_up(Step::GiveUp(JobError::MergeConflict, None), 1, minutes(0)),
-            Err((JobError::MergeConflict, None))
+            give_up(
+                Step::GiveUp(JobError::MergeConflict, None, None),
+                1,
+                minutes(0)
+            ),
+            Err((JobError::MergeConflict, None, None))
         );
 
         // The backoff of the jobs covers the wait before `dead`.
@@ -926,7 +951,8 @@ mod tests {
             base,
             Err(Step::GiveUp(
                 JobError::MergeConflict,
-                Some(ConflictCulprit::BaseBranch)
+                Some(ConflictCulprit::BaseBranch),
+                Some(1),
             ))
         );
 
@@ -941,7 +967,8 @@ mod tests {
             culprit,
             Err(Step::GiveUp(
                 JobError::MergeConflict,
-                Some(ConflictCulprit::QueuePr { pr_number: 3 })
+                Some(ConflictCulprit::QueuePr { pr_number: 3 }),
+                Some(4),
             ))
         );
 
@@ -978,7 +1005,61 @@ mod tests {
             contained,
             Err(Step::GiveUp(
                 JobError::MergeConflict,
-                Some(ConflictCulprit::BaseBranch)
+                Some(ConflictCulprit::BaseBranch),
+                Some(7),
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_conflict_distinguishes_base_branch_from_earlier_member() {
+        let (sim, target, root) = world();
+        let settings = settings(|_| {});
+        let bad_base = head(&sim, &target, &root, 12, &[("a.txt", Some("x"))]);
+        let main = sim
+            .commit(&target.repo, &root, &[("a.txt", Some("y"))])
+            .unwrap();
+        sim.push(&target.repo, "main", &main, &bot()).unwrap();
+
+        // Batch [11, 12, 13]: member #12 conflicts directly with `main`.
+        let m11 = head(&sim, &target, &main, 11, &[("f11.txt", Some("11"))]);
+        let m13 = head(&sim, &target, &main, 13, &[("f13.txt", Some("13"))]);
+        let against_base = build(
+            &sim,
+            &settings,
+            &target,
+            &request(&main, vec![], vec![m11.clone(), bad_base, m13.clone()]),
+        )
+        .await;
+
+        assert_eq!(
+            against_base,
+            Err(Step::GiveUp(
+                JobError::MergeConflict,
+                Some(ConflictCulprit::BaseBranch),
+                Some(12),
+            ))
+        );
+
+        // Batch [21, 22, 23]: member #23 merges cleanly onto `main` alone but
+        // conflicts with earlier batch member #21 (must NOT blame BaseBranch).
+        let m21 = head(&sim, &target, &main, 21, &[("shared.txt", Some("21"))]);
+        let m22 = head(&sim, &target, &main, 22, &[("f22.txt", Some("22"))]);
+        let m23 = head(&sim, &target, &main, 23, &[("shared.txt", Some("23"))]);
+        let against_member = build(
+            &sim,
+            &settings,
+            &target,
+            &request(&main, vec![], vec![m21, m22, m23]),
+        )
+        .await;
+
+        assert_eq!(
+            against_member,
+            Err(Step::GiveUp(
+                JobError::MergeConflict,
+                Some(ConflictCulprit::QueuePr { pr_number: 21 }),
+                Some(23),
             ))
         );
     }
@@ -1001,7 +1082,11 @@ mod tests {
 
         assert_eq!(
             build(&sim, &settings, &target, &forbidden).await,
-            Err(Step::GiveUp(JobError::PermissionsBlockTestBranch, None))
+            Err(Step::GiveUp(
+                JobError::PermissionsBlockTestBranch,
+                None,
+                None
+            ))
         );
 
         let down = request(
@@ -1046,7 +1131,7 @@ mod tests {
 
         assert_eq!(
             build(&sim, &settings, &target, &no_drafts).await,
-            Err(Step::GiveUp(JobError::DraftPrsNotAllowed, None))
+            Err(Step::GiveUp(JobError::DraftPrsNotAllowed, None, None))
         );
     }
 
@@ -1091,7 +1176,7 @@ mod tests {
                 &request(&both, vec![], member(4, &both))
             )
             .await,
-            Err(Step::GiveUp(JobError::ConfigParsingFailure, None))
+            Err(Step::GiveUp(JobError::ConfigParsingFailure, None, None))
         );
 
         // Without a file, the rules; without a rule, no source gives a status.
@@ -1106,7 +1191,7 @@ mod tests {
                 &request(&main, vec![], member(5, &main))
             )
             .await,
-            Err(Step::GiveUp(JobError::NoRequiredStatuses, None))
+            Err(Step::GiveUp(JobError::NoRequiredStatuses, None, None))
         );
     }
 
@@ -1164,7 +1249,7 @@ mod tests {
             ),
             (
                 "    branch_protection_injection: none\n",
-                Err(Step::GiveUp(JobError::NoRequiredStatuses, None)),
+                Err(Step::GiveUp(JobError::NoRequiredStatuses, None, None)),
             ),
         ];
 

@@ -2,8 +2,8 @@
 
 use cihub_config::QueueSettings;
 use cihub_domain::{
-    CheckConclusion, EventId, GroupKind, GroupState, Item, ItemState, Lifecycle, Reason, RunStatus,
-    TestGroup,
+    CheckConclusion, ConflictCulprit, EventId, GroupKind, GroupState, Item, ItemState, Lifecycle,
+    Reason, RunStatus, TestGroup, TestRun,
 };
 use time::{Duration, OffsetDateTime};
 
@@ -12,7 +12,7 @@ use crate::ids::IdGen;
 use crate::snapshot::Subject;
 
 use crate::plan::Step;
-use crate::plan::events::{ItemExtras, group_to, item_to_with, new_run, run_to};
+use crate::plan::events::{ItemExtras, group_to, item_to, item_to_with, new_run, run_to};
 use crate::plan::rules::formation::{bisection_room, current_window, window_has_room, window_to};
 
 /// A run in progress passes when every required status passes, fails at
@@ -83,6 +83,31 @@ pub(in crate::plan) fn run_conclusion(
         })
 }
 
+/// The batch member that conflicts directly with the target branch at
+/// `group.base_sha`, when assembly identified it on a still-valid base.
+fn direct_conflict_member<'a>(
+    s: &'a Snapshot,
+    group: &TestGroup,
+    run: &TestRun,
+) -> Option<&'a Item> {
+    if run.conflict_culprit != Some(ConflictCulprit::BaseBranch)
+        || !s.target.valid_bases.contains(&group.base_sha)
+    {
+        return None;
+    }
+
+    let pr_number = run.conflicting_pr?;
+    group
+        .item_ids
+        .iter()
+        .filter_map(|id| s.items.get(id))
+        .find(|item| {
+            item.pr_number == pr_number
+                && item.state == ItemState::Testing
+                && item.group_id == Some(group.id)
+        })
+}
+
 /// A group in `testing` follows the end of its latest run. A run that
 /// passes outside a bisection opens the window by one.
 pub(in crate::plan) fn group_follows_run(
@@ -96,6 +121,20 @@ pub(in crate::plan) fn group_follows_run(
         .find_map(|group| {
             let run = s.latest_run(group.id)?;
             let reason = run.failure_reason;
+
+            if run.status == RunStatus::Failed
+                && reason == Some(Reason::StartTestRunMergeConflict)
+                && group.item_ids.len() > 1
+                && let Some(member) = direct_conflict_member(s, group, run)
+            {
+                return Some(Step {
+                    cause: s.cause(Subject::Run(run.id)),
+                    kinds: vec![
+                        item_to(member, ItemState::Failed, Reason::StartTestRunMergeConflict),
+                        group_to(group, GroupState::Dissolved, Reason::BatchMemberLeft),
+                    ],
+                });
+            }
 
             let (to, reason) = match (run.status, reason) {
                 (RunStatus::Succeeded, _) => (GroupState::TestsPassed, Reason::TestRunPassed),

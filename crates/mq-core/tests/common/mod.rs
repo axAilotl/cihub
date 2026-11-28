@@ -300,12 +300,23 @@ impl World {
     }
 
     pub fn fail_assembly(&mut self, run_id: RunId, error: JobError) -> Outcome {
+        self.fail_assembly_with(run_id, error, None, None)
+    }
+
+    pub fn fail_assembly_with(
+        &mut self,
+        run_id: RunId,
+        error: JobError,
+        conflict_culprit: Option<cihub_domain::ConflictCulprit>,
+        conflicting_pr: Option<u64>,
+    ) -> Outcome {
         self.fact(
             Actor::System,
             EventKind::TestBranchAssemblyFailed {
                 run_id,
                 error,
-                conflict_culprit: None,
+                conflict_culprit,
+                conflicting_pr,
             },
         )
     }

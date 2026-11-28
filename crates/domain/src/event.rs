@@ -161,6 +161,9 @@ pub enum EventKind {
         error: JobError,
         /// What a member conflicts with, for a merge conflict.
         conflict_culprit: Option<ConflictCulprit>,
+        /// The member PR whose merge into the test branch conflicted, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conflicting_pr: Option<u64>,
     },
     /// Fact: the merge job merged the PR of an item.
     #[serde(rename = "merge.succeeded")]
@@ -594,6 +597,28 @@ mod tests {
         json["payload"]["direct"] = true.into();
 
         assert_eq!(serde_json::from_value::<EventKind>(json).unwrap(), kind);
+    }
+
+    #[test]
+    fn a_stored_assembly_failure_without_conflicting_pr_still_reads() {
+        let run_id = RunId::from_ulid(ulid::Ulid(9));
+        let json = serde_json::json!({
+            "type": "test_branch.assembly_failed",
+            "payload": {
+                "run_id": run_id,
+                "error": "merge_conflict",
+                "conflict_culprit": { "kind": "base_branch" }
+            }
+        });
+        assert_eq!(
+            serde_json::from_value::<EventKind>(json).unwrap(),
+            EventKind::TestBranchAssemblyFailed {
+                run_id,
+                error: JobError::MergeConflict,
+                conflict_culprit: Some(ConflictCulprit::BaseBranch),
+                conflicting_pr: None,
+            }
+        );
     }
 
     #[test]

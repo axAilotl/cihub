@@ -349,6 +349,7 @@ fn apply_fact(snapshot: &mut Snapshot, event: &Event) -> Outcome {
             run_id,
             error,
             conflict_culprit,
+            conflicting_pr,
         } => {
             let outcome = request(
                 snapshot,
@@ -362,6 +363,7 @@ fn apply_fact(snapshot: &mut Snapshot, event: &Event) -> Outcome {
                 && let Some(run) = snapshot.runs.get_mut(run_id)
             {
                 run.conflict_culprit.clone_from(conflict_culprit);
+                run.conflicting_pr = *conflicting_pr;
             }
             outcome
         }
@@ -784,6 +786,7 @@ fn apply_decision(snapshot: &mut Snapshot, event: &Event) -> Result<(), ApplyErr
                             failure_reason: None,
                             failure_causing_statuses: Vec::new(),
                             conflict_culprit: None,
+                            conflicting_pr: None,
                         },
                     );
                 }
