@@ -19,11 +19,11 @@
 (***************************************************************************)
 \* The code that this model copies (scripts/tla-pins.sh): a change of it
 \* fails `mise run lint` until the model is read against it again.
-\* pin crates/mq-core/src/apply.rs fn target_pushed c558c6dec192
-\* pin crates/mq-core/src/apply.rs region merge-succeeded-is-own 9f057466ec8d
-\* pin crates/mergequeue/src/scheduler.rs region target-push-waits f97868dd49f3
+\* pin crates/mq-core/src/apply.rs fn target_pushed b283d046d9b4
+\* pin crates/mq-core/src/apply.rs region merge-succeeded-is-own c8a77bb33630
+\* pin crates/mergequeue/src/scheduler.rs region target-push-waits ac129f906ff4
 \* pin crates/mergequeue/src/repair.rs fn merge_in_flight 213da43850cc
-\* pin crates/mergequeue/src/repair.rs fn read_target 01942c4a4f55
+\* pin crates/mergequeue/src/repair.rs fn read_target c7921157b849
 \* pin crates/mergequeue/src/merge.rs fn land d93fe7c677bc
 
 EXTENDS Naturals, Sequences, FiniteSets
@@ -91,21 +91,38 @@ Pushed(kn, before, after) ==
         isLate == before # None /\ before # kn.head /\ isPast(before)
         isKnownOwn == after \in kn.own
         own == kn.own \ {after}
+        isParentMismatch ==
+            /\ before # None
+            /\ (kn.head = after \/ isPast(after))
+            /\ after \in Merges
+            /\ kn.parents[after] # None
+            /\ kn.parents[after] # before
+            /\ Fault # "own_without_before"
         isIgnored == \/ kn.head = after
                      \/ isPast(after)
                      \/ isLate /\ isKnownOwn /\ Fault # "late_own_restarts"
                      \/ isLate /\ Fault = "late_push_ignored"
         isOwn == isKnownOwn /\ (Fault = "own_without_before" \/ before = None \/ before = kn.head)
-    IN IF isIgnored THEN [kn EXCEPT !.own = own]
+    IN IF isParentMismatch
+       THEN [kn EXCEPT !.own = own,
+                       !.parents = [kn.parents EXCEPT ![after] = before],
+                       !.valid = {b \in kn.valid : b = kn.head}]
+       ELSE IF isIgnored THEN [kn EXCEPT !.own = own]
        ELSE IF isLate THEN [kn EXCEPT !.own = own, !.valid = {b \in kn.valid : b = kn.head}]
-       ELSE [head |-> after, recent |-> kn.recent \cup {kn.head}, own |-> own,
-             valid |-> (IF isOwn THEN kn.valid ELSE {}) \cup {after}]
+       ELSE [kn EXCEPT !.head = after, !.recent = kn.recent \cup {kn.head}, !.own = own,
+                       !.valid = (IF isOwn THEN kn.valid ELSE {}) \cup {after}]
 
 \* A push removed a base that no outside commit has made wrong.
 RemovesRight(kn, kn2) == \E b \in kn.valid \ kn2.valid : IsRight(b)
 
 ApplyFact(kn, f) ==
-    IF f.kind = "merged" THEN [kn EXCEPT !.own = kn.own \cup {f.sha}]
+    IF f.kind = "merged" THEN
+        LET advances == f.sha \notin kn.recent /\ kn.head # f.sha /\ kn.head = f.parent
+            parents == [kn.parents EXCEPT ![f.sha] = f.parent]
+        IN IF advances
+           THEN [head |-> f.sha, recent |-> kn.recent \cup {kn.head}, own |-> kn.own \cup {f.sha},
+                 valid |-> kn.valid \cup {f.sha}, parents |-> parents]
+           ELSE [kn EXCEPT !.own = kn.own \cup {f.sha}, !.parents = parents]
     ELSE Pushed(kn, None, f.sha)
 
 \* The facts of queue_inbox, in their order.
@@ -128,7 +145,8 @@ Init ==
     /\ facts = <<>>
     /\ reading = FALSE
     /\ reads = 0
-    /\ k = [head |-> Base, recent |-> {}, own |-> {}, valid |-> {Base}]
+    /\ k = [head |-> Base, recent |-> {}, own |-> {}, valid |-> {Base},
+            parents |-> [m \in Merges |-> None]]
     /\ seen = {Base}
     /\ landed = {}
     /\ rc = "idle"
@@ -166,7 +184,7 @@ BeginReconciliation ==
 \* flight; merge_in_flight reads the tables now, not at the snapshot.
 ReadDelivery ==
     LET d == Head(todo)
-        waits == d.after \notin k.own /\ MergeInFlight
+        waits == d.after \notin (k.own \cup {k.head} \cup k.recent) /\ MergeInFlight
         k2 == Pushed(k, d.before, d.after)
     IN /\ rc = "deliveries"
        /\ todo # <<>>
@@ -201,7 +219,7 @@ GiveFact(m) ==
     /\ phase[m] \in {"merged", "done"}
     /\ ~given[m]
     /\ given' = [given EXCEPT ![m] = TRUE]
-    /\ facts' = Append(facts, [kind |-> "merged", sha |-> m])
+    /\ facts' = Append(facts, [kind |-> "merged", sha |-> m, parent |-> plannedOn[m]])
     /\ UNCHANGED <<main, phase, plannedOn, sent, inbox, reading, reads, k, seen, rc, todo,
                    spurious, untested, landed>>
 

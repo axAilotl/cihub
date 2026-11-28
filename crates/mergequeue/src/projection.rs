@@ -4,7 +4,7 @@
 //! (`UPDATE … WHERE state = $from`), and its row count is checked.
 
 use cihub_domain::{
-    CheckObservation, CheckReport, Event, EventKind, EventType, Item, ItemId, ItemState,
+    CheckObservation, CheckReport, Event, EventKind, EventType, Item, ItemId, ItemState, JobError,
     Mergeability, OrgId, QueueId, Reason, RunStatus,
 };
 use cihub_mq_core::Snapshot;
@@ -243,7 +243,12 @@ pub(crate) async fn project(
             .await;
             one_row(done, event)?;
         }
-        EventKind::TargetPushed { .. } => {
+        EventKind::TargetPushed { .. }
+        | EventKind::MergeSucceeded { .. }
+        | EventKind::MergeFailed {
+            error: JobError::TargetMoved,
+            ..
+        } => {
             let head = after.target.head.as_ref().map(|head| &head.value);
             let done = sqlx::query("UPDATE queues SET target_head_sha = $2 WHERE id = $1")
                 .bind(event.queue_id.to_string())
@@ -325,7 +330,6 @@ pub(crate) async fn project(
         | EventKind::ItemCancelRequested { .. }
         | EventKind::ItemRestartRequested { .. }
         | EventKind::TargetsReceived { .. }
-        | EventKind::MergeSucceeded { .. }
         | EventKind::MergeFailed { .. }
         | EventKind::QueueControlRequested { .. }
         | EventKind::QueueSettingsChanged { .. }

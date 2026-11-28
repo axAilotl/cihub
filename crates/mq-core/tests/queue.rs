@@ -585,10 +585,9 @@ fn a_merge_expects_the_base_then_the_merge_of_each_predecessor() {
     assert_replays(&w);
 }
 
-/// CIH-137: the late push of `m2` still moves the head back from `x`, and PR 3
-/// passes on `m2`; its merge expects `m2` and the job finds `x`: it merges
-/// nothing, the queue forgets the target, takes the next read of `x`, and tests
-/// again.
+/// When an outside push's webhook was lost, PR 3 passes on `m2` while the real
+/// target moved to `x`; the merge job refuses it (`target_moved`), the queue
+/// forgets the target, takes the next read of `x`, and tests again on `x`.
 #[test]
 fn a_target_that_moved_at_merge_time_restarts_the_groups_on_the_read_head() {
     let mut w = World::new(settings(window(3)));
@@ -601,11 +600,6 @@ fn a_target_that_moved_at_merge_time_restarts_the_groups_on_the_read_head() {
     }
     merge(&mut w, 1, "m1");
     merge(&mut w, 2, "m2");
-    push_from(&mut w, "m2", "x");
-    push_from(&mut w, "m1", "m2");
-    // PR 3 is tested again on `m2`, the wrong head.
-    w.assemble_all();
-    w.report(3, CheckConclusion::Success);
 
     assert_eq!(expected_head(&mut w, 3), Some("m2".into()));
 
@@ -623,6 +617,162 @@ fn a_target_that_moved_at_merge_time_restarts_the_groups_on_the_read_head() {
             .map(|g| w.snapshot.groups[&g].base_sha.clone()),
         Some("x".into())
     );
+    assert_replays(&w);
+}
+
+#[test]
+fn a_merge_advances_target_head_before_the_push_webhook_arrives() {
+    let mut w = World::new(settings(window(1)));
+    let base = w.snapshot.target.head.clone().unwrap().value;
+    w.submit(1, Priority::MEDIUM);
+    w.assemble_all();
+    w.report(1, CheckConclusion::Success);
+
+    // PR 1 merges; its push webhook has NOT arrived yet.
+    merge(&mut w, 1, "m1");
+
+    assert_eq!(w.snapshot.target.head.as_ref().unwrap().value, "m1");
+    assert!(w.snapshot.target.recent_heads.contains(&base));
+    assert!(w.snapshot.target.valid_bases.contains("m1"));
+
+    // PR 2 enters and forms a group BEFORE PR 1's target.pushed webhook arrives.
+    w.submit(2, Priority::MEDIUM);
+    assert_eq!(w.state(2), Some(ItemState::Testing));
+
+    let group2_id = w.item(2).unwrap().group_id.unwrap();
+    let group2 = &w.snapshot.groups[&group2_id];
+    assert_eq!(
+        group2.base_sha, "m1",
+        "next group uses merged_sha, not stale pre-merge head"
+    );
+    assert!(group2.predecessor_ids.is_empty());
+
+    // When the confirming push webhook for m1 arrives later, it is applied once
+    // without restarting PR 2 (preserving replay compatibility), and a duplicate
+    // redelivery is ignored.
+    let pushed = w.fact(
+        user(),
+        EventKind::TargetPushed {
+            before: Some(base.clone()),
+            after: "m1".into(),
+            sender_id: None,
+        },
+    );
+    assert_eq!(pushed, Outcome::Applied);
+    let duplicate = w.fact(
+        user(),
+        EventKind::TargetPushed {
+            before: Some(base),
+            after: "m1".into(),
+            sender_id: None,
+        },
+    );
+    assert_eq!(duplicate, Outcome::Ignored);
+    assert_eq!(w.item(2).unwrap().group_id, Some(group2_id));
+    assert!(!decided_with(&w, Reason::ManualPushToTargetBranch));
+    assert_replays(&w);
+}
+
+#[test]
+fn bisection_after_a_merge_uses_merged_sha_before_push_webhook_arrives() {
+    let mut w = World::new(settings(|l| {
+        l.window_floor = Some(Setting::new(2));
+        l.window_ceiling = Some(Setting::new(2));
+        l.batching_enabled = Some(Setting::new(true));
+        l.batching_size = Some(Setting::new(2));
+        l.bisection_concurrency = Some(Setting::new(2));
+    }));
+    let base = w.snapshot.target.head.clone().unwrap().value;
+    // PR 1 (no_batch) ahead of batch [2, 3].
+    w.submit_no_batch(1);
+    w.submit(2, Priority::MEDIUM);
+    w.submit(3, Priority::MEDIUM);
+    w.assemble_all();
+    // Batch [2, 3] fails while PR 1 is still testing -> enters pending_failure.
+    w.report(2, CheckConclusion::Failure);
+    assert_eq!(w.state(2), Some(ItemState::PendingFailure));
+    assert_eq!(w.state(3), Some(ItemState::PendingFailure));
+
+    // PR 1 passes and merges; bisection of [2, 3] starts immediately BEFORE
+    // PR 1's target.pushed webhook arrives.
+    w.report(1, CheckConclusion::Success);
+    merge(&mut w, 1, "m1");
+
+    for pr in [2, 3] {
+        let group_id = w.item(pr).unwrap().group_id.unwrap();
+        let group = &w.snapshot.groups[&group_id];
+        assert_eq!(
+            group.base_sha, "m1",
+            "bisection group for PR {pr} must use m1"
+        );
+    }
+
+    // Late push webhook for m1 is applied once without restarting the bisection halves.
+    let pushed = w.fact(
+        user(),
+        EventKind::TargetPushed {
+            before: Some(base),
+            after: "m1".into(),
+            sender_id: None,
+        },
+    );
+    assert_eq!(pushed, Outcome::Applied);
+    assert!(!decided_with(&w, Reason::ManualPushToTargetBranch));
+    assert_replays(&w);
+}
+
+#[test]
+fn out_of_order_merge_webhooks_do_not_restart_or_move_head_back() {
+    let mut w = World::new(settings(window(3)));
+    let base = w.snapshot.target.head.clone().unwrap().value;
+    for pr in 1..=3 {
+        w.submit(pr, Priority::MEDIUM);
+    }
+    w.assemble_all();
+    for pr in 1..=3 {
+        w.report(pr, CheckConclusion::Success);
+    }
+
+    merge(&mut w, 1, "m1");
+    merge(&mut w, 2, "m2");
+
+    // Reversed merge webhooks (m2 before m1) are both ignored with zero restarts (CIH-140).
+    push_from(&mut w, "m1", "m2");
+    push_from(&mut w, &base, "m1");
+    assert_eq!(w.state(3), Some(ItemState::TestsPassed));
+    assert!(!decided_with(&w, Reason::ManualPushToTargetBranch));
+
+    // Outside push x arrives, then a duplicate/late m2 push does NOT move head back.
+    push_from(&mut w, "m2", "x");
+    push_from(&mut w, "m1", "m2");
+    assert_eq!(w.snapshot.target.head.as_ref().unwrap().value, "x");
+    let group3 = &w.snapshot.groups[&w.item(3).unwrap().group_id.unwrap()];
+    assert_eq!(group3.base_sha, "x");
+    assert_replays(&w);
+}
+
+#[test]
+fn a_merge_push_with_unexpected_before_invalidates_pre_merge_bases() {
+    let mut w = World::new(settings(window(2)));
+    for pr in 1..=2 {
+        w.submit(pr, Priority::MEDIUM);
+    }
+    w.assemble_all();
+    for pr in 1..=2 {
+        w.report(pr, CheckConclusion::Success);
+    }
+
+    // PR 1 merges and advances head to "own", assuming parent was base.
+    merge(&mut w, 1, "own");
+    assert_eq!(w.state(2), Some(ItemState::TestsPassed));
+
+    // Even if the webhook for "outside" itself was lost, the push webhook for
+    // "own" reveals before = "outside" != base, restarting PR 2 on "own".
+    push_from(&mut w, "outside", "own");
+    assert_eq!(w.state(2), Some(ItemState::Testing));
+    assert!(decided_with(&w, Reason::ManualPushToTargetBranch));
+    let group2 = &w.snapshot.groups[&w.item(2).unwrap().group_id.unwrap()];
+    assert_eq!(group2.base_sha, "own");
     assert_replays(&w);
 }
 

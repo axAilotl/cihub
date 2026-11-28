@@ -373,13 +373,14 @@ fn apply_fact(snapshot: &mut Snapshot, event: &Event) -> Outcome {
             // A merge of an item that is neither `tests_passed` nor the direct merge
             // candidate was not planned on the current bases, so its push must
             // clear them.
-            let is_own = snapshot
+            let is_tested = snapshot
                 .items
                 .get(item_id)
-                .is_some_and(|item| item.state == ItemState::TestsPassed)
-                || snapshot
-                    .direct_merge_candidate()
-                    .is_some_and(|candidate| candidate.id == *item_id);
+                .is_some_and(|item| item.state == ItemState::TestsPassed);
+            let is_direct = snapshot
+                .direct_merge_candidate()
+                .is_some_and(|candidate| candidate.id == *item_id);
+            let is_own = is_tested || is_direct;
             // The merge job checked this head before it merged.
             let parent = snapshot
                 .items
@@ -398,6 +399,21 @@ fn apply_fact(snapshot: &mut Snapshot, event: &Event) -> Outcome {
                 },
             );
             if outcome == Outcome::Applied && is_own {
+                let head = snapshot.target.head.as_ref().map(|h| h.value.as_str());
+                let is_past = snapshot.target.recent_heads.iter().any(|h| h == merged_sha);
+                let advances = !is_past
+                    && head != Some(merged_sha.as_str())
+                    && match (&parent, head) {
+                        (Some(expected), Some(current)) => expected == current,
+                        (None, _) => is_direct,
+                        (Some(_), None) => false,
+                    };
+                if advances {
+                    advance_own_head(snapshot, event, merged_sha);
+                }
+                // Keep merged_sha in own_shas until its confirming push arrives so
+                // the first push replays cleanly (including logs recorded before
+                // own-head advancement) while duplicate pushes remain ignored.
                 snapshot.target.own_shas.insert(merged_sha.clone());
             }
             if let (Outcome::Applied, Some(parent)) = (&outcome, parent) {
@@ -481,6 +497,32 @@ fn apply_fact(snapshot: &mut Snapshot, event: &Event) -> Outcome {
     }
 }
 
+/// Advances `snapshot.target.head` to `after` for a queue merge whose
+/// expected parent matches the known head, so groups formed before the push
+/// webhook arrives start from `after` instead of the pre-merge head.
+fn advance_own_head(snapshot: &mut Snapshot, event: &Event, after: &str) {
+    let target = &mut snapshot.target;
+    if let Some(old) = target.head.take() {
+        target.recent_heads.push_back(old.value);
+        if target.recent_heads.len() > RECENT_HEADS {
+            target.recent_heads.pop_front();
+        }
+    }
+
+    target.head = Some(Observed {
+        value: after.to_owned(),
+        fact_id: event.id,
+        observed_at: event.occurred_at,
+    });
+    target.valid_bases.insert(after.to_owned());
+
+    let used: Vec<String> = snapshot.live_groups().map(|g| g.base_sha.clone()).collect();
+    snapshot
+        .target
+        .valid_bases
+        .retain(|b| b == after || used.contains(b));
+}
+
 /// A push belongs to the queue only when its `before` is unknown or is the
 /// head: another `before` means that commits came in between. A push that
 /// arrives late (its `after` is a past head, or its `before` is a past head
@@ -498,7 +540,34 @@ fn target_pushed(
     let is_late = before.is_some_and(|b| Some(b) != head && past(b));
     let is_known_own = target.own_shas.remove(after);
 
-    if head == Some(after) || past(after) || (is_late && is_known_own) {
+    // A merge whose head we already advanced may have landed on an outside
+    // commit in the window before the merge call; its push reveals the real
+    // parent and invalidates the bases before the current head.
+    if let Some(before) = before
+        && before != after
+        && (head == Some(after) || past(after))
+        && target
+            .merge_parents
+            .get(after)
+            .is_some_and(|expected| expected != before)
+    {
+        target
+            .merge_parents
+            .insert(after.to_owned(), before.to_owned());
+        target.valid_bases.retain(|b| Some(b.as_str()) == head);
+
+        return Outcome::Applied;
+    }
+
+    if head == Some(after) || past(after) {
+        return if is_known_own {
+            Outcome::Applied
+        } else {
+            Outcome::Ignored
+        };
+    }
+
+    if is_late && is_known_own {
         return Outcome::Ignored;
     }
 

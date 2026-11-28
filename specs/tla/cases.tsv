@@ -7,9 +7,10 @@ target-head	TargetHead	TargetHead	-	pass	-	-
 target-head-inflight-jobs-only	TargetHead	TargetHead	Fault="inflight_jobs_only"	NoSpuriousRestart	-	-
 target-head-end-before-fact	TargetHead	TargetHead	Fault="end_before_fact"	NoSpuriousRestart	-	-
 target-head-own-without-before	TargetHead	TargetHead	Fault="own_without_before"	ViewOfTheHeadIsRight	-	-
-bug-target-head-read-before-merge-fact	TargetHead	TargetHead	MaxReads=1	NoSpuriousRestart	CIH-139	efficiency
+target-head-read-rechecks	TargetHead	TargetHead	MaxReads=1;Outside=FALSE	pass	-	-
+target-head-read-without-recheck	TargetHead	TargetHead	MaxReads=1;ReadChecksAgain=FALSE	NoSpuriousRestart	-	-
 bug-target-head-read-of-own-head	TargetHead	TargetHead	MaxReads=1;ReadChecksAgain=TRUE	ViewOfTheHeadIsRight	CIH-138	efficiency
-bug-target-head-reversed-merge-webhooks	TargetHead	TargetHead	Merges={"m1", "m2"};Outside=FALSE	NoSpuriousRestart	CIH-140	efficiency
+target-head-reversed-merge-webhooks	TargetHead	TargetHead	Merges={"m1", "m2"};Outside=FALSE	pass	-	-
 bug-target-head-head-moves-back	TargetHead	TargetHead	Merges={"m1", "m2"}	ViewOfTheHeadIsRight	CIH-137	efficiency
 witness-target-head-outside-seen	TargetHead	TargetHead	-	OutsideNeverSeen	-	-
 witness-target-head-all-merged	TargetHead	TargetHead	-	NotAllMerged	-	-

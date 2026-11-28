@@ -20,7 +20,8 @@ use crate::QueueLog;
 use crate::conditions_status::observe_open_prs_job;
 use crate::config::read_setup_job;
 use crate::jobs::{
-    Failure, give_back_facts, job, read_payload, refresh_reads, subject, target_of, window,
+    Failure, give_back, give_back_facts, job, read_payload, refresh_reads, subject, target_of,
+    window,
 };
 use crate::merge::MERGE_PR;
 use crate::target::QueueTarget;
@@ -146,7 +147,8 @@ pub(crate) async fn read_checks(
 
 /// Reads the head of the target branch and gives it back, unless a merge
 /// of the queue is in flight: its head would look like a push from outside
-/// before the fact of the merge.
+/// before the fact of the merge. Checks again after reading the head in case
+/// a merge started in between (`specs/tla/TargetHead.tla`, `ReadChecksAgain`).
 pub(crate) async fn read_target(
     pool: &PgPool,
     scm: &dyn Scm,
@@ -170,13 +172,29 @@ pub(crate) async fn read_target(
         return Ok(());
     };
 
+    let mut tx = begin_system(pool).await?;
+    if merge_in_flight(&mut tx, target.queue_id).await? {
+        tx.commit().await?;
+        return Ok(());
+    }
+
     let fact = EventKind::TargetPushed {
         before: None,
         after,
         sender_id: None,
     };
 
-    give_back_facts(pool, &target, vec![(Actor::System, fact)], now).await
+    give_back(
+        &mut tx,
+        target.org_id,
+        target.queue_id,
+        vec![(Actor::System, fact)],
+        now,
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok(())
 }
 
 /// Asks, in the class `interactive`, for a read of each live PR of `queue`, of
