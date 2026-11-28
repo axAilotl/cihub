@@ -2,7 +2,8 @@
 
 use cihub_config::QueueSettings;
 use cihub_domain::{
-    EventKind, GroupId, GroupKind, GroupState, Item, ItemState, OptimizationMode, Reason, TestGroup,
+    ConflictCulprit, EventKind, GroupId, GroupKind, GroupState, Item, ItemState, OptimizationMode,
+    Reason, TestGroup,
 };
 use time::OffsetDateTime;
 
@@ -109,6 +110,42 @@ pub(in crate::plan) fn bisection(
         })
 }
 
+/// When `parent` failed assembly because a batch member conflicted with an
+/// earlier member in `parent`, returns the split index separating the earlier
+/// member from the conflicting one (or isolating the conflicting member once
+/// the earlier one already passed). Only the first half is started, so the
+/// conflicting PR is neither wastefully assembled on top of the earlier PR nor
+/// evicted before the earlier PR actually passes.
+fn conflict_split(s: &Snapshot, parent: &TestGroup, waiting: &[&Item]) -> Option<usize> {
+    if waiting.len() < 2 {
+        return None;
+    }
+
+    let run = s.latest_run(parent.id)?;
+    if run.failure_reason != Some(Reason::StartTestRunMergeConflict) {
+        return None;
+    }
+
+    let Some(ConflictCulprit::QueuePr {
+        pr_number: earlier_pr,
+    }) = run.conflict_culprit
+    else {
+        return None;
+    };
+
+    let member_pr = run.conflicting_pr?;
+    let member_idx = waiting
+        .iter()
+        .position(|item| item.pr_number == member_pr)?;
+    let earlier_idx = waiting.iter().position(|item| item.pr_number == earlier_pr);
+
+    match earlier_idx {
+        Some(idx) if idx < member_idx => Some(member_idx),
+        None if member_idx == 0 => Some(1),
+        _ => None,
+    }
+}
+
 /// Cuts `waiting` in two halves, the first rounded up, and tests each one in a
 /// new child group of `parent`, at the same time while the bisection pool has
 /// room: the second half is tested on top of the first. A half that finds no
@@ -128,13 +165,16 @@ fn split(
 
     let base = &s.target.head.as_ref()?.value;
     let order = s.queue_order();
-    let (first_half, second_half) = waiting.split_at(waiting.len().div_ceil(2));
+    let targeted = conflict_split(s, parent, waiting);
+    let split_at = targeted.unwrap_or_else(|| waiting.len().div_ceil(2));
+    let take = if targeted.is_some() { 1 } else { room };
+    let (first_half, second_half) = waiting.split_at(split_at);
     let mut kinds = Vec::new();
 
     for half in [first_half, second_half]
         .into_iter()
         .filter(|h| !h.is_empty())
-        .take(room)
+        .take(take)
     {
         let first = half.first()?;
         let index = order.iter().position(|i| i.id == first.id)?;

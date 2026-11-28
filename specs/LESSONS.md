@@ -73,7 +73,8 @@ for a reason that the code cannot show; remove one when its reason no longer hol
 
 - **L-ALG-1** No lenient optimistic merge: the groups behind an evicted PR tested code that will not land.
 - **L-ALG-2** No eviction on a failure that the bisection infers without a run: a flaky test can explain it.
-- **L-ALG-3** A conflict at the assembly of a group of several PRs does not fail them all: the bisection finds it.
+- **L-ALG-3** A conflict at the assembly of a group of several PRs never fails the whole batch: a member proved to
+  conflict with the base branch alone is evicted directly; a member conflicting with an earlier member splits there.
 - **L-ALG-4** A batch that cannot grow (a `no_batch` item behind it) starts at once, without `max_wait_minutes`.
 - **L-ALG-5** The simulator cannot show `batched` saving time (its CI has no runner limit): `mise run rust:load`
   compares the runs per merged PR instead.

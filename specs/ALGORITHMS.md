@@ -57,8 +57,11 @@ Code: `crates/mergequeue/src/assembly.rs` (`ASSEMBLE_TEST_BRANCH`)
 
 - **ALG-12** The executor merges the predecessors, then the members, on a temporary branch at `base_sha`, then
   creates the test branch at the result, so that the CI sees one push, for the final commit only.
-- **ALG-13** A conflict on a member gives `start_test_run_merge_conflict` with a `conflict_culprit`: `base_branch`,
-  or the first PR ahead that conflicts with it, which a second pass finds on a conflict only.
+- **ALG-13** A conflict on a member gives `start_test_run_merge_conflict` with `conflicting_pr` and a
+  `conflict_culprit`: `base_branch`, or the first predecessor or earlier batch member that conflicts with it, which a
+  second pass finds on a conflict only. When a batch member conflicts directly with `base_branch`, it is evicted at
+  once and the remaining members restart without bisecting; a conflict with an earlier batch member splits at the
+  conflicting member and tests the earlier half first.
 - **ALG-14** A conflict on a predecessor concludes nothing: the run of that predecessor meets it and decides.
 - **ALG-15** The branch prefixes cannot change while the queue has live items.
 

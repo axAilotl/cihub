@@ -8455,3 +8455,151 @@ async fn read_target_skips_giving_fact_when_a_merge_starts_during_branch_head(po
         "read_target must drop its read when a merge starts during branch_head"
     );
 }
+
+/// In batched mode, a PR conflicting directly with the target branch is evicted
+/// immediately without bisecting the clean members of the batch, while a PR
+/// conflicting only with an earlier batch member that fails CI is NOT evicted.
+#[sqlx::test(migrator = "cihub_store::MIGRATOR")]
+async fn batch_conflicts_evict_base_culprit_directly_and_preserve_member_conflicts(pool: PgPool) {
+    let mut q = SimQueue::new(pool.clone()).await;
+    let sim = q.sim.clone();
+    let config = format!(
+        "version: 1\nqueues:\n  - branch: main\n    strategy: batched\n    \
+         required_statuses: [{REQUIRED}]\n    direct_merge_mode: off\n    \
+         failure_budget:\n      retries: 0\n    batching:\n      enabled: true\n      \
+         size: 4\n      max_wait_minutes: 1\n"
+    );
+    let root = target_repo(&sim, &[("a.txt", "a"), (".cihub.yaml", &config)]);
+    let (pr1, head1) = open_pr_with(&sim, &root, 1, &[("f1.txt", Some("1"))]);
+    let (pr2, head2) = open_pr_with(&sim, &root, 2, &[("a.txt", Some("pr2"))]);
+    let (pr3, head3) = open_pr_with(&sim, &root, 3, &[("f3.txt", Some("3"))]);
+    let (pr4, head4) = open_pr_with(&sim, &root, 4, &[("f4.txt", Some("4"))]);
+    assert_eq!((pr1, pr2, pr3, pr4), (1, 2, 3, 4));
+    for h in [&head1, &head2, &head3, &head4] {
+        sim.report_check(&repo(), h, check(REQUIRED, true)).unwrap();
+    }
+
+    q.deliver().await;
+    q.settle().await;
+
+    // Submit PRs 1..=4 in deterministic order while all four are mergeable on `root`.
+    let main_conflict = sim
+        .commit(&repo(), &root, &[("a.txt", Some("main-edit"))])
+        .unwrap();
+    for pr in 1..=4 {
+        sim.comment(&repo(), pr, &alice(), "/cihub merge").unwrap();
+        q.deliver().await;
+        q.settle().await;
+    }
+
+    // Push the conflicting commit to `main` so the re-assembled batch hits a direct
+    // base-branch conflict on PR 2!
+    sim.push(&repo(), "main", &main_conflict, &bob()).unwrap();
+    q.deliver().await;
+    q.settle().await;
+
+    // Advance past batching max_wait_minutes so [1, 3, 4] immediately form a batch.
+    q.clock.advance(2);
+    q.wake().await;
+    q.settle().await;
+
+    let runs = q.runs_in_progress().await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].2, vec![1, 3, 4]);
+    sim.report_check(&repo(), &runs[0].1, check(REQUIRED, true))
+        .unwrap();
+    q.deliver().await;
+    q.settle().await;
+
+    assert_eq!(
+        current_items(&pool).await,
+        vec![
+            (1, "merged".into(), "merge_graph_merge".into()),
+            (2, "failed".into(), "start_test_run_merge_conflict".into()),
+            (3, "merged".into(), "merge_graph_merge".into()),
+            (4, "merged".into(), "merge_graph_merge".into()),
+        ]
+    );
+
+    let mut tx = begin_system(&pool).await.unwrap();
+    let bisections: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events
+         WHERE type = 'group.formed' AND payload->>'kind' = 'bisection'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    drop(tx);
+    assert_eq!(
+        bisections, 0,
+        "direct base conflict must evict PR 2 without bisecting the batch"
+    );
+
+    // Part 2: PR `pr5` and PR `pr7` conflict with EACH OTHER (not with `main`),
+    // and `pr5` fails CI; `pr7` must NOT be evicted and must merge alongside
+    // `pr6` and `pr8`.
+    let head_now = sim.branch(&repo(), "main").unwrap();
+    let (pr5, head5) = open_pr_with(&sim, &head_now, 5, &[("shared.txt", Some("5"))]);
+    let (pr6, head6) = open_pr_with(&sim, &head_now, 6, &[("f6.txt", Some("6"))]);
+    let (pr7, head7) = open_pr_with(&sim, &head_now, 7, &[("shared.txt", Some("7"))]);
+    let (pr8, head8) = open_pr_with(&sim, &head_now, 8, &[("f8.txt", Some("8"))]);
+    for h in [&head5, &head6, &head7, &head8] {
+        sim.report_check(&repo(), h, check(REQUIRED, true)).unwrap();
+    }
+    for pr in [pr5, pr6, pr7, pr8] {
+        sim.comment(&repo(), pr, &alice(), "/cihub merge").unwrap();
+        q.deliver().await;
+        q.settle().await;
+    }
+
+    for _ in 0..20 {
+        let runs = q.runs_in_progress().await;
+        if runs.is_empty() {
+            q.clock.advance(2);
+            q.wake().await;
+            q.settle().await;
+            if q.runs_in_progress().await.is_empty() {
+                break;
+            }
+            continue;
+        }
+        for (_, sha, _) in runs {
+            let contains_pr5 = sim
+                .file(&repo(), &sha, "shared.txt", JobClass::Repair)
+                .await
+                .unwrap()
+                .as_deref()
+                == Some("5");
+            sim.report_check(&repo(), &sha, check(REQUIRED, !contains_pr5))
+                .unwrap();
+        }
+        q.deliver().await;
+        q.settle().await;
+    }
+
+    let part2_prs = [
+        i64::try_from(pr5).unwrap(),
+        i64::try_from(pr6).unwrap(),
+        i64::try_from(pr7).unwrap(),
+        i64::try_from(pr8).unwrap(),
+    ];
+    let items: Vec<(i64, String, String)> = current_items(&pool)
+        .await
+        .into_iter()
+        .filter(|(pr, ..)| part2_prs.contains(pr))
+        .collect();
+    assert_eq!(
+        items,
+        vec![
+            (
+                part2_prs[0],
+                "failed".into(),
+                "test_run_required_status_failed".into()
+            ),
+            (part2_prs[1], "merged".into(), "merge_graph_merge".into()),
+            (part2_prs[2], "merged".into(), "merge_graph_merge".into()),
+            (part2_prs[3], "merged".into(), "merge_graph_merge".into()),
+        ]
+    );
+    q.stop().await;
+}

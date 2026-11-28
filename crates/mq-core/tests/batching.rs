@@ -606,3 +606,135 @@ fn a_no_batch_pr_does_not_wait_for_the_batch_ahead_of_it() {
     assert_eq!(groups(&w)[2], (GroupKind::Batch, vec![3, 4]));
     assert_replays(&w);
 }
+
+#[test]
+fn a_batch_member_conflicting_with_base_is_evicted_directly_without_bisection() {
+    let mut w = bisecting(5);
+    submit_all(&mut w, 1..=5);
+    assert_eq!(groups(&w), vec![(GroupKind::Batch, vec![1, 2, 3, 4, 5])]);
+
+    let run_id = w.run(1).unwrap();
+    w.fail_assembly_with(
+        run_id,
+        JobError::MergeConflict,
+        Some(cihub_domain::ConflictCulprit::BaseBranch),
+        Some(3),
+    );
+
+    assert_eq!(w.ended().get(&3), Some(&ItemState::Failed));
+    assert!(transitioned(
+        &w,
+        ItemState::Failed,
+        Reason::StartTestRunMergeConflict
+    ));
+    assert!(
+        !formed_since(&w, 0)
+            .iter()
+            .any(|(kind, _)| *kind == GroupKind::Bisection),
+        "direct base conflict must not trigger bisection"
+    );
+
+    // Remaining clean PRs re-batch cleanly and merge in one run.
+    w.advance(5);
+    assert_eq!(
+        groups(&w).last(),
+        Some(&(GroupKind::Batch, vec![1, 2, 4, 5]))
+    );
+    w.drain(&[].into());
+
+    assert_eq!(ended(&w, ItemState::Merged), vec![1, 2, 4, 5]);
+    assert_eq!(ended(&w, ItemState::Failed), vec![3]);
+    assert!(
+        !formed_since(&w, 0)
+            .iter()
+            .any(|(kind, _)| *kind == GroupKind::Bisection),
+        "no bisection group should ever be formed"
+    );
+    assert_replays(&w);
+}
+
+#[test]
+fn a_batch_member_conflicting_with_a_failing_earlier_member_is_not_evicted() {
+    let mut w = bisecting(4);
+    submit_all(&mut w, 1..=4);
+    assert_eq!(groups(&w), vec![(GroupKind::Batch, vec![1, 2, 3, 4])]);
+
+    // PR #3 conflicts with PR #1 (not base); PR #1 will fail CI.
+    let run_id = w.run(1).unwrap();
+    w.fail_assembly_with(
+        run_id,
+        JobError::MergeConflict,
+        Some(cihub_domain::ConflictCulprit::QueuePr { pr_number: 1 }),
+        Some(3),
+    );
+
+    // Bisection splits at PR #3 -> tests [1, 2] first while [3, 4] wait safely.
+    assert_eq!(w.state(3), Some(ItemState::PendingFailure));
+    assert_eq!(
+        formed_since(&w, 0),
+        vec![
+            (GroupKind::Batch, vec![1, 2, 3, 4]),
+            (GroupKind::Bisection, vec![1, 2]),
+        ]
+    );
+
+    // Drain where PR #1 fails CI (and #3 does not conflict once #1 is gone).
+    w.drain(&[1].into());
+
+    assert_eq!(ended(&w, ItemState::Failed), vec![1]);
+    assert_eq!(ended(&w, ItemState::Merged), vec![2, 3, 4]);
+    assert_replays(&w);
+}
+
+#[test]
+fn a_batch_member_conflicting_with_a_passing_earlier_member_is_isolated_cleanly() {
+    let mut w = bisecting(5);
+    submit_all(&mut w, 1..=5);
+
+    // PR #2 conflicts with PR #1; PR #1 is healthy and passes CI.
+    let run_id = w.run(1).unwrap();
+    w.fail_assembly_with(
+        run_id,
+        JobError::MergeConflict,
+        Some(cihub_domain::ConflictCulprit::QueuePr { pr_number: 1 }),
+        Some(2),
+    );
+
+    // Splits at PR #2 -> tests [1] alone first.
+    assert_eq!(
+        formed_since(&w, 0),
+        vec![
+            (GroupKind::Batch, vec![1, 2, 3, 4, 5]),
+            (GroupKind::Bisection, vec![1]),
+        ]
+    );
+
+    w.assemble_all();
+    w.report(1, CheckConclusion::Success);
+
+    // After [1] passes, [2] is isolated alone without dragging [3, 4, 5] into it.
+    assert_eq!(
+        formed_since(&w, 0),
+        vec![
+            (GroupKind::Batch, vec![1, 2, 3, 4, 5]),
+            (GroupKind::Bisection, vec![1]),
+            (GroupKind::Bisection, vec![2]),
+        ]
+    );
+
+    w.merge_all();
+    let run2 = w.run(2).unwrap();
+    w.fail_assembly_with(
+        run2,
+        JobError::MergeConflict,
+        Some(cihub_domain::ConflictCulprit::BaseBranch),
+        Some(2),
+    );
+
+    assert_eq!(w.ended().get(&2), Some(&ItemState::Failed));
+    w.drain(&[].into());
+
+    assert_eq!(ended(&w, ItemState::Merged), vec![1, 3, 4, 5]);
+    assert_eq!(ended(&w, ItemState::Failed), vec![2]);
+    assert_replays(&w);
+}
