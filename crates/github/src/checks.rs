@@ -9,7 +9,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 
 use crate::GithubApp;
-use crate::client::encode;
+use crate::client::{PER_PAGE, encode};
 use crate::graphql::{Nodes, decode};
 use crate::translate::{check_conclusion, check_run_status, status_report};
 
@@ -159,6 +159,57 @@ pub(crate) async fn set_status(
         .rest(repo, class, Method::POST, &rest, Some(body))
         .await?;
     answer.expect_status(&[StatusCode::CREATED]).map(drop)
+}
+
+/// Cancels active GitHub Actions workflow runs on `branch`; a run that already
+/// completed (409) or disappeared (404), or a repository without Actions (404),
+/// is treated as already done.
+pub(crate) async fn cancel_branch_runs(
+    app: &GithubApp,
+    repo: &RepoRef,
+    branch: &str,
+    class: JobClass,
+) -> Result<(), ScmError> {
+    #[derive(Deserialize)]
+    struct WorkflowRuns {
+        workflow_runs: Vec<WorkflowRun>,
+    }
+
+    #[derive(Deserialize)]
+    struct WorkflowRun {
+        id: u64,
+        status: String,
+        head_branch: Option<String>,
+    }
+
+    let encoded_branch = encode(branch).replace('/', "%2F");
+    let rest = format!("/actions/runs?branch={encoded_branch}&per_page={PER_PAGE}");
+    let answer = app.rest(repo, class, Method::GET, &rest, None).await?;
+    if answer.status == StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+
+    let list: WorkflowRuns = answer.expect_status(&[StatusCode::OK])?.json()?;
+    for run in list.workflow_runs {
+        let is_active = matches!(
+            run.status.as_str(),
+            "queued" | "in_progress" | "waiting" | "pending" | "requested"
+        );
+        if run.head_branch.as_deref() != Some(branch) || !is_active {
+            continue;
+        }
+
+        let cancel_rest = format!("/actions/runs/{}/cancel", run.id);
+        let cancelled = app
+            .rest(repo, class, Method::POST, &cancel_rest, None)
+            .await?;
+        match cancelled.status {
+            StatusCode::ACCEPTED | StatusCode::CONFLICT | StatusCode::NOT_FOUND => {}
+            _ => return Err(cancelled.error()),
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

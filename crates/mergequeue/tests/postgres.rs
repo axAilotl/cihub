@@ -8181,6 +8181,14 @@ async fn read_target_skips_giving_fact_when_a_merge_starts_during_branch_head(po
         ) -> cihub_scm::ScmFuture<'a, ()> {
             self.inner.delete_branch(repo, branch, class)
         }
+        fn cancel_branch_runs<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            branch: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, ()> {
+            self.inner.cancel_branch_runs(repo, branch, class)
+        }
         fn merge_into_branch<'a>(
             &'a self,
             repo: &'a RepoRef,
@@ -8600,6 +8608,110 @@ async fn batch_conflicts_evict_base_culprit_directly_and_preserve_member_conflic
             (part2_prs[2], "merged".into(), "merge_graph_merge".into()),
             (part2_prs[3], "merged".into(), "merge_graph_merge".into()),
         ]
+    );
+    q.stop().await;
+}
+
+/// Cleanup cancels active CI runs on ephemeral `cihub-merge/*` branches for
+/// interrupted, cancelled or failed runs, skips cancellation on succeeded runs,
+/// and still deletes the branch when cancellation fails (e.g. missing permission).
+#[sqlx::test(migrator = "cihub_store::MIGRATOR")]
+async fn cleanup_cancels_ci_runs_best_effort_and_skips_succeeded(pool: PgPool) {
+    let mut q = SimQueue::new(pool.clone()).await;
+    let sim = q.sim.clone();
+    let config = format!(
+        "version: 1\nqueues:\n  - branch: main\n    required_statuses: [{REQUIRED}]\n    \
+         direct_merge_mode: off\n    failure_budget:\n      retries: 0\n    \
+         window:\n      floor: 2\n      ceiling: 2\n"
+    );
+    let main = target_repo(&sim, &[("a.txt", "a"), (".cihub.yaml", &config)]);
+
+    q.deliver().await;
+    q.settle().await;
+
+    let (pr1, head1) = open_pr_with(&sim, &main, 1, &[("f1.txt", Some("1"))]);
+    let (pr2, head2) = open_pr_with(&sim, &main, 2, &[("f2.txt", Some("2"))]);
+    for h in [&head1, &head2] {
+        sim.report_check(&repo(), h, check(REQUIRED, true)).unwrap();
+    }
+    for pr in [pr1, pr2] {
+        sim.comment(&repo(), pr, &alice(), "/cihub merge").unwrap();
+        q.deliver().await;
+        q.settle().await;
+    }
+
+    let runs = q.runs_in_progress().await;
+    assert_eq!(runs.len(), 2);
+    let (run1_id, sha1, _) = runs.iter().find(|r| r.2 == vec![pr1]).unwrap().clone();
+    let (run2_id, _, _) = runs.iter().find(|r| r.2 == vec![pr2]).unwrap().clone();
+
+    let mut tx = begin_system(&pool).await.unwrap();
+    let branch1: String = sqlx::query_scalar("SELECT test_branch FROM test_runs WHERE id = $1")
+        .bind(run1_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let branch2: String = sqlx::query_scalar("SELECT test_branch FROM test_runs WHERE id = $1")
+        .bind(run2_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    drop(tx);
+
+    // Fail PR 1 -> PR 1 fails and PR 2's first run is interrupted.
+    // Inject a 403 on the first cancel call to prove cleanup still deletes branches!
+    sim.fail(Fault {
+        call: Some(ScmMethod::CancelBranchRuns),
+        error: ScmError::Forbidden("missing actions:write".into()),
+        times: 1,
+    });
+    sim.report_check(&repo(), &sha1, check(REQUIRED, false))
+        .unwrap();
+    q.deliver().await;
+    q.settle().await;
+
+    // Both branches must be deleted even though one cancel call returned 403.
+    assert_eq!(sim.branch(&repo(), &branch1), None);
+    assert_eq!(sim.branch(&repo(), &branch2), None);
+
+    let cancel_calls = sim
+        .calls()
+        .iter()
+        .filter(|c| c.method == ScmMethod::CancelBranchRuns)
+        .count();
+    assert_eq!(
+        cancel_calls, 2,
+        "cleanup must attempt cancellation for both the failed and interrupted runs"
+    );
+
+    // PR 2's second run passes and merges -> cleanup must NOT cancel a succeeded run.
+    let (run2b_id, sha2b, prs2b) = q.runs_in_progress().await.remove(0);
+    assert_eq!(prs2b, vec![pr2]);
+    let mut tx = begin_system(&pool).await.unwrap();
+    let branch2b: String = sqlx::query_scalar("SELECT test_branch FROM test_runs WHERE id = $1")
+        .bind(run2b_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    drop(tx);
+
+    sim.report_check(&repo(), &sha2b, check(REQUIRED, true))
+        .unwrap();
+    q.deliver().await;
+    q.settle().await;
+
+    assert_eq!(sim.branch(&repo(), &branch2b), None);
+    assert!(
+        !sim.cancelled_branches(&repo()).contains(&branch2b),
+        "succeeded run must not trigger CI run cancellation"
+    );
+    assert_eq!(
+        sim.calls()
+            .iter()
+            .filter(|c| c.method == ScmMethod::CancelBranchRuns)
+            .count(),
+        2,
+        "succeeded run must not make a cancel_branch_runs call"
     );
     q.stop().await;
 }

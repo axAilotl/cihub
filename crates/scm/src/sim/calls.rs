@@ -202,6 +202,19 @@ impl RepoCalls for Sim {
         })
     }
 
+    fn cancel_branch_runs<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        branch: &'a str,
+        class: JobClass,
+    ) -> ScmFuture<'a, ()> {
+        self.call_on_repo(ScmMethod::CancelBranchRuns, repo, class, |ctx| {
+            ctx.repo.cancelled_branches.push(branch.to_owned());
+
+            Ok(())
+        })
+    }
+
     fn merge_into_branch<'a>(
         &'a self,
         repo: &'a RepoRef,

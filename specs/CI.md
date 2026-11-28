@@ -50,6 +50,7 @@ sequenceDiagram
 - **CI-8** A CI job reads its run identifier from the last segment of the branch name: `${GITHUB_HEAD_REF##*/}` on a
   `pull_request` event (the `draft_pr` mode), `${GITHUB_REF##*/}` on a `push` event. `GET
   /api/v1/orgs/{org}/repos/{repo}/runs/{run_id}` then gives the PRs that the run tests.
-- **CI-9** At the end of the run, whatever its result, `cleanup_test_branch` closes the draft PR and deletes the
-  test branch and the temporary branch, after `keep_test_branches_minutes` (0 by default), which keeps them for a
-  debug.
+- **CI-9** At the end of the run, whatever its result, `cleanup_test_branch` cancels any active CI runs on the test
+  branch when the run did not succeed (best-effort, so a missing permission or API error never blocks cleanup), then
+  closes the draft PR and deletes the test branch and the temporary branch, after `keep_test_branches_minutes` (0 by
+  default), which keeps them for a debug.

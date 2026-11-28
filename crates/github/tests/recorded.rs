@@ -1298,3 +1298,95 @@ async fn the_install_page_of_the_app_is_read_once() {
     );
     assert_eq!(second, first);
 }
+
+#[tokio::test]
+async fn cancel_branch_runs_cancels_only_active_runs_on_the_exact_branch() {
+    let now = OffsetDateTime::from_unix_timestamp(1_789_000_000).unwrap();
+    let branch = "cihub-merge/pr-7/run_01";
+    let list_path = "/repos/acme/app/actions/runs?branch=cihub-merge%2Fpr-7%2Frun_01&per_page=100";
+    let list = answer(
+        "GET",
+        list_path,
+        200,
+        json!({
+            "workflow_runs": [
+                { "id": 101, "status": "in_progress", "head_branch": branch },
+                { "id": 102, "status": "queued", "head_branch": branch },
+                { "id": 103, "status": "completed", "head_branch": branch },
+                { "id": 104, "status": "in_progress", "head_branch": "main" },
+                { "id": 105, "status": "waiting", "head_branch": branch },
+            ]
+        }),
+    );
+    let cancel_101 = answer(
+        "POST",
+        "/repos/acme/app/actions/runs/101/cancel",
+        202,
+        json!({}),
+    );
+    // 409 Conflict means the run already completed: treated as idempotent success.
+    let cancel_102 = answer(
+        "POST",
+        "/repos/acme/app/actions/runs/102/cancel",
+        409,
+        json!({ "message": "Cannot cancel a workflow run that is completed." }),
+    );
+    let cancel_105 = answer(
+        "POST",
+        "/repos/acme/app/actions/runs/105/cancel",
+        202,
+        json!({}),
+    );
+    let replay = Replay::start(vec![
+        token("7", now),
+        list,
+        cancel_101,
+        cancel_102,
+        cancel_105,
+    ])
+    .await;
+    let app = app(&replay.url, now);
+    let repo = repo("7", "acme", "app");
+
+    app.cancel_branch_runs(&repo, branch, JobClass::Repair)
+        .await
+        .unwrap();
+    replay.finish();
+}
+
+#[tokio::test]
+async fn cancel_branch_runs_treats_404_as_ok_and_reports_forbidden() {
+    let now = OffsetDateTime::from_unix_timestamp(1_789_000_000).unwrap();
+    let branch = "cihub-merge/pr-8/run_02";
+    let list_path = "/repos/acme/app/actions/runs?branch=cihub-merge%2Fpr-8%2Frun_02&per_page=100";
+    let not_found = answer("GET", list_path, 404, json!({ "message": "Not Found" }));
+    let list = answer(
+        "GET",
+        list_path,
+        200,
+        json!({
+            "workflow_runs": [
+                { "id": 201, "status": "in_progress", "head_branch": branch },
+            ]
+        }),
+    );
+    let forbidden = answer(
+        "POST",
+        "/repos/acme/app/actions/runs/201/cancel",
+        403,
+        json!({ "message": "Resource not accessible by integration" }),
+    );
+    let replay = Replay::start(vec![token("7", now), not_found, list, forbidden]).await;
+    let app = app(&replay.url, now);
+    let repo = repo("7", "acme", "app");
+
+    app.cancel_branch_runs(&repo, branch, JobClass::Repair)
+        .await
+        .unwrap();
+    let err = app
+        .cancel_branch_runs(&repo, branch, JobClass::Repair)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ScmError::Forbidden(_)), "{err:?}");
+    replay.finish();
+}

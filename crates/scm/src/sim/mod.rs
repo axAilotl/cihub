@@ -111,6 +111,7 @@ struct Repo {
     rules: BTreeMap<String, RequiredChecks>,
     restrictions: BTreeMap<String, UpdateRestriction>,
     permissions: BTreeMap<String, Permission>,
+    cancelled_branches: Vec<String>,
 }
 
 /// A repository and the counters of the simulator, for a change of the
@@ -151,6 +152,7 @@ impl Sim {
                 rules: BTreeMap::new(),
                 restrictions: BTreeMap::new(),
                 permissions: BTreeMap::new(),
+                cancelled_branches: Vec::new(),
             };
             let added = state
                 .repos
@@ -194,6 +196,17 @@ impl Sim {
                 .repos
                 .get(&repo.external_id)
                 .and_then(|repo| repo.branches.get(branch).cloned())
+        })
+    }
+
+    /// The branches for which `cancel_branch_runs` was called, in order.
+    pub fn cancelled_branches(&self, repo: &RepoRef) -> Vec<String> {
+        self.with(|state| {
+            state
+                .repos
+                .get(&repo.external_id)
+                .map(|repo| repo.cancelled_branches.clone())
+                .unwrap_or_default()
         })
     }
 

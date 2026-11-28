@@ -10,7 +10,7 @@ use std::fmt::Write;
 use cihub_config::{QueueSettings, RepoConfig};
 use cihub_domain::{
     Actor, BranchProtectionInjection, ConflictCulprit, EventKind, JobClass, JobError,
-    RequiredStatusesSource, RunId, RunStatus, Trigger, temp_branch,
+    RequiredStatusesSource, RunId, RunStatus, Trigger, run_of_test_branch, temp_branch,
 };
 use cihub_mq_core::{Head, TestBranch};
 use cihub_platform::{Job, MAX_ATTEMPTS, error_chain};
@@ -590,8 +590,10 @@ pub(crate) async fn assemble_run(
     give_back_facts(pool, &target, vec![(Actor::System, fact)], now).await
 }
 
-/// Closes the draft PR and deletes the branches of the run of the job, once
-/// the run ended. Each step is a success when its state is already reached.
+/// Cancels any active CI runs on an interrupted, cancelled, failed or timed-out
+/// test branch (best-effort), closes the draft PR and deletes the branches of
+/// the run once it ended. Each step is a success when its state is already
+/// reached.
 pub(crate) async fn cleanup_run(
     pool: &PgPool,
     scm: &dyn Scm,
@@ -601,8 +603,8 @@ pub(crate) async fn cleanup_run(
     let request: CleanupTestBranch = read_payload(job)?;
     let target = target_of(pool, job).await?;
     let mut tx = begin_system(pool).await?;
-    let run: Option<(String, Option<i64>, String)> = sqlx::query_as(
-        "SELECT test_branch, draft_pr_number, status::text FROM test_runs WHERE id = $1",
+    let run: Option<(String, Option<i64>, String, Option<String>)> = sqlx::query_as(
+        "SELECT test_branch, draft_pr_number, status::text, test_sha FROM test_runs WHERE id = $1",
     )
     .bind(request.run_id.to_string())
     .fetch_optional(&mut *tx)
@@ -610,7 +612,7 @@ pub(crate) async fn cleanup_run(
 
     tx.commit().await?;
 
-    let Some((test_branch, draft_pr_number, status)) = run else {
+    let Some((test_branch, draft_pr_number, status, test_sha)) = run else {
         return Ok(());
     };
 
@@ -624,6 +626,21 @@ pub(crate) async fn cleanup_run(
     }
 
     let repo = &target.repo;
+    let should_cancel = match status {
+        RunStatus::Interrupted | RunStatus::Cancelled | RunStatus::TimedOut => true,
+        RunStatus::Failed => test_sha.is_some(),
+        RunStatus::Succeeded | RunStatus::Assembling | RunStatus::InProgress => false,
+    };
+    if should_cancel
+        && run_of_test_branch(&test_branch) == Some(request.run_id)
+        && let Err(err) = scm.cancel_branch_runs(repo, &test_branch, job.class).await
+    {
+        warn!(
+            error = &err as &dyn std::error::Error,
+            test_branch, "ci_runs.not_cancelled"
+        );
+    }
+
     if let Some(number) = draft_pr_number.and_then(|n| u64::try_from(n).ok()) {
         scm.close_pr(repo, number, job.class).await?;
     }
