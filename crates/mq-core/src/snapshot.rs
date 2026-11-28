@@ -125,6 +125,8 @@ pub struct Snapshot {
     pub target_branch: String,
     /// A lost access leaves it as it is.
     pub state: QueueState,
+    // A snapshot that a reconciliation wrote before this field has none.
+    #[serde(default)]
     pub is_access_lost: bool,
     /// The mode in force.
     pub mode: QueueMode,
