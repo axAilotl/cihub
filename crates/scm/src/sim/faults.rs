@@ -34,6 +34,8 @@ pub enum ScmMethod {
     SetBranch,
     /// [`crate::RepoCalls::delete_branch`].
     DeleteBranch,
+    /// [`crate::RepoCalls::cancel_branch_runs`].
+    CancelBranchRuns,
     /// [`crate::RepoCalls::merge_into_branch`].
     MergeIntoBranch,
     /// [`crate::RepoCalls::merge_pr`].
@@ -92,6 +94,7 @@ impl ScmMethod {
             self,
             Self::SetBranch
                 | Self::DeleteBranch
+                | Self::CancelBranchRuns
                 | Self::MergeIntoBranch
                 | Self::MergePr
                 | Self::SetStatus

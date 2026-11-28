@@ -148,6 +148,14 @@ pub trait RepoCalls: Send + Sync {
         class: JobClass,
     ) -> ScmFuture<'a, ()>;
 
+    /// Cancels active CI runs on `branch`; idempotent when no run is active.
+    fn cancel_branch_runs<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        branch: &'a str,
+        class: JobClass,
+    ) -> ScmFuture<'a, ()>;
+
     /// Merges the commit `sha` into the branch `branch`.
     fn merge_into_branch<'a>(
         &'a self,

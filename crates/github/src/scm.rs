@@ -127,6 +127,15 @@ impl RepoCalls for GithubApp {
         Box::pin(git::delete_branch(self, repo, branch, class))
     }
 
+    fn cancel_branch_runs<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        branch: &'a str,
+        class: JobClass,
+    ) -> ScmFuture<'a, ()> {
+        Box::pin(checks::cancel_branch_runs(self, repo, branch, class))
+    }
+
     fn merge_into_branch<'a>(
         &'a self,
         repo: &'a RepoRef,
