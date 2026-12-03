@@ -338,7 +338,213 @@ fn touched_paths(files: &[CompareFile]) -> BTreeSet<String> {
     paths
 }
 
-fn overlap_is_union_only(
+/// A contiguous edit replacing `base[base_start..base_end]` with `replacement`.
+#[derive(Debug, PartialEq, Eq)]
+struct DiffHunk<'a> {
+    base_start: usize,
+    base_end: usize,
+    replacement: Vec<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+enum DiffStep {
+    Equal,
+    Delete,
+    Insert,
+}
+
+/// Myers O((N+M)D) shortest edit script over `a` -> `b`, returning `None` if
+/// edit distance exceeds `MAX_DIFF_DISTANCE`.
+fn myers_steps(base: &[&str], side: &[&str]) -> Option<Vec<DiffStep>> {
+    const MAX_DIFF_DISTANCE: usize = 1024;
+    let (base_len, side_len) = (base.len(), side.len());
+    let max_dist = (base_len + side_len).min(MAX_DIFF_DISTANCE);
+    let mut frontier = vec![0usize; 2 * max_dist + 1];
+    let mut trace: Vec<Vec<usize>> = Vec::new();
+    let mut found_dist = None;
+
+    'outer: for dist in 0..=max_dist {
+        trace.push(frontier.clone());
+        let mut diag_idx = max_dist - dist;
+        while diag_idx <= max_dist + dist {
+            let take_down = diag_idx == max_dist - dist
+                || (diag_idx != max_dist + dist && frontier[diag_idx - 1] < frontier[diag_idx + 1]);
+            let mut base_pos = if take_down {
+                frontier[diag_idx + 1]
+            } else {
+                frontier[diag_idx - 1] + 1
+            };
+            let mut side_pos = (base_pos + max_dist).checked_sub(diag_idx)?;
+            while base_pos < base_len && side_pos < side_len && base[base_pos] == side[side_pos] {
+                base_pos += 1;
+                side_pos += 1;
+            }
+            frontier[diag_idx] = base_pos;
+            if base_pos >= base_len && side_pos >= side_len {
+                found_dist = Some(dist);
+                break 'outer;
+            }
+            diag_idx += 2;
+        }
+    }
+
+    let final_dist = found_dist?;
+    let mut steps = Vec::with_capacity(base_len + side_len);
+    let (mut base_pos, mut side_pos) = (base_len, side_len);
+    for dist in (1..=final_dist).rev() {
+        let prev = &trace[dist];
+        let diag_idx = (base_pos + max_dist).checked_sub(side_pos)?;
+        let from_down = diag_idx == max_dist - dist
+            || (diag_idx != max_dist + dist && prev[diag_idx - 1] < prev[diag_idx + 1]);
+        let prev_diag = if from_down {
+            diag_idx + 1
+        } else {
+            diag_idx - 1
+        };
+        let prev_base = prev[prev_diag];
+        let prev_side = (prev_base + max_dist).checked_sub(prev_diag)?;
+        while base_pos > prev_base && side_pos > prev_side {
+            steps.push(DiffStep::Equal);
+            base_pos -= 1;
+            side_pos -= 1;
+        }
+        if base_pos == prev_base {
+            steps.push(DiffStep::Insert);
+            side_pos -= 1;
+        } else {
+            steps.push(DiffStep::Delete);
+            base_pos -= 1;
+        }
+    }
+    while base_pos > 0 && side_pos > 0 {
+        steps.push(DiffStep::Equal);
+        base_pos -= 1;
+        side_pos -= 1;
+    }
+    steps.reverse();
+    Some(steps)
+}
+
+fn diff_hunks<'a>(base: &[&'a str], side: &[&'a str]) -> Option<Vec<DiffHunk<'a>>> {
+    let mut prefix = 0;
+    while prefix < base.len() && prefix < side.len() && base[prefix] == side[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < base.len() - prefix
+        && suffix < side.len() - prefix
+        && base[base.len() - 1 - suffix] == side[side.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let a = &base[prefix..base.len() - suffix];
+    let b = &side[prefix..side.len() - suffix];
+    if a.is_empty() && b.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let steps = myers_steps(a, b)?;
+    let mut hunks = Vec::new();
+    let (mut bi, mut si) = (prefix, prefix);
+    let mut current: Option<DiffHunk<'a>> = None;
+    for step in steps {
+        match step {
+            DiffStep::Equal => {
+                if let Some(h) = current.take() {
+                    hunks.push(h);
+                }
+                bi += 1;
+                si += 1;
+            }
+            DiffStep::Delete => {
+                let h = current.get_or_insert_with(|| DiffHunk {
+                    base_start: bi,
+                    base_end: bi,
+                    replacement: Vec::new(),
+                });
+                bi += 1;
+                h.base_end = bi;
+            }
+            DiffStep::Insert => {
+                let h = current.get_or_insert_with(|| DiffHunk {
+                    base_start: bi,
+                    base_end: bi,
+                    replacement: Vec::new(),
+                });
+                h.replacement.push(side[si]);
+                si += 1;
+            }
+        }
+    }
+    if let Some(h) = current {
+        hunks.push(h);
+    }
+    Some(hunks)
+}
+
+/// Strict fail-closed 3-way line merge: succeeds only when every edit hunk from
+/// `ours` and `theirs` is either identical or strictly non-overlapping and
+/// non-adjacent in `base`.
+fn three_way_merge_text(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    if ours == theirs {
+        return Some(ours.to_owned());
+    }
+    if ours == base {
+        return Some(theirs.to_owned());
+    }
+    if theirs == base {
+        return Some(ours.to_owned());
+    }
+
+    let base_lines: Vec<&str> = base.split_inclusive('\n').collect();
+    let ours_lines: Vec<&str> = ours.split_inclusive('\n').collect();
+    let theirs_lines: Vec<&str> = theirs.split_inclusive('\n').collect();
+
+    let ours_hunks = diff_hunks(&base_lines, &ours_lines)?;
+    let theirs_hunks = diff_hunks(&base_lines, &theirs_lines)?;
+
+    let mut out = String::with_capacity(ours.len().max(theirs.len()) + 64);
+    let (mut pos, mut i, mut j) = (0usize, 0usize, 0usize);
+    let emit_hunk = |out: &mut String, pos: &mut usize, hunk: &DiffHunk<'_>| {
+        for line in &base_lines[*pos..hunk.base_start] {
+            out.push_str(line);
+        }
+        for line in &hunk.replacement {
+            out.push_str(line);
+        }
+        *pos = hunk.base_end;
+    };
+
+    while i < ours_hunks.len() && j < theirs_hunks.len() {
+        let (oh, th) = (&ours_hunks[i], &theirs_hunks[j]);
+        if oh == th {
+            emit_hunk(&mut out, &mut pos, oh);
+            i += 1;
+            j += 1;
+        } else if oh.base_end < th.base_start {
+            emit_hunk(&mut out, &mut pos, oh);
+            i += 1;
+        } else if th.base_end < oh.base_start {
+            emit_hunk(&mut out, &mut pos, th);
+            j += 1;
+        } else {
+            return None;
+        }
+    }
+    for oh in &ours_hunks[i..] {
+        emit_hunk(&mut out, &mut pos, oh);
+    }
+    for th in &theirs_hunks[j..] {
+        emit_hunk(&mut out, &mut pos, th);
+    }
+    for line in &base_lines[pos..] {
+        out.push_str(line);
+    }
+    Some(out)
+}
+
+fn resolvable_overlap(
     base_files: &[CompareFile],
     head_files: &[CompareFile],
     union_files: &[String],
@@ -353,7 +559,7 @@ fn overlap_is_union_only(
         return None;
     }
     let allowed: BTreeSet<&str> = union_files.iter().map(String::as_str).collect();
-    if !overlap.iter().all(|path| allowed.contains(path.as_str())) {
+    if !overlap.iter().any(|path| allowed.contains(path.as_str())) {
         return None;
     }
     let modified_only = |files: &[CompareFile]| {
@@ -447,10 +653,11 @@ pub(crate) async fn resolve_union_conflict(
     }
     let merge_base = head_cmp.merge_base_commit.sha;
     let base_cmp = compare_commits(app, repo, &merge_base, base_sha, class).await?;
-    let Some(overlap) = overlap_is_union_only(&base_cmp.files, &head_cmp.files, union_files) else {
+    let Some(overlap) = resolvable_overlap(&base_cmp.files, &head_cmp.files, union_files) else {
         return Ok(UnionMergeOutcome::NotUnionResolvable);
     };
 
+    let union_set: BTreeSet<&str> = union_files.iter().map(String::as_str).collect();
     let mut union_blobs = HashMap::with_capacity(overlap.len());
     for path in &overlap {
         let base_text = file(app, repo, &merge_base, path, class)
@@ -462,7 +669,14 @@ pub(crate) async fn resolve_union_conflict(
         ) else {
             return Ok(UnionMergeOutcome::NotUnionResolvable);
         };
-        let merged = union_merge_text(&base_text, &ours, &theirs);
+        let merged = if union_set.contains(path.as_str()) {
+            union_merge_text(&base_text, &ours, &theirs)
+        } else {
+            let Some(clean) = three_way_merge_text(&base_text, &ours, &theirs) else {
+                return Ok(UnionMergeOutcome::NotUnionResolvable);
+            };
+            clean
+        };
         let blob_sha = create_blob(app, repo, &merged, class).await?;
         union_blobs.insert(path.clone(), blob_sha);
     }
@@ -504,33 +718,67 @@ mod tests {
     }
 
     #[test]
-    fn overlap_allows_only_configured_modified_union_files() {
+    fn resolvable_overlap_allows_union_plus_modified_shared_files() {
         let allowed = vec!["server/src/cissa_server/sql/ORDER".to_owned()];
         let base_files = vec![
             cmp_file("server/src/cissa_server/sql/ORDER", "modified", Some("b1")),
-            cmp_file("server/src/cissa_server/sql/a.sql", "added", Some("b2")),
+            cmp_file("server/src/cissa_server/ask.py", "modified", Some("b2")),
+            cmp_file("server/src/cissa_server/sql/a.sql", "added", Some("b3")),
         ];
         let head_files = vec![
             cmp_file("server/src/cissa_server/sql/ORDER", "modified", Some("h1")),
-            cmp_file("server/src/cissa_server/sql/b.sql", "added", Some("h2")),
+            cmp_file("server/src/cissa_server/ask.py", "modified", Some("h2")),
+            cmp_file("server/src/cissa_server/sql/b.sql", "added", Some("h3")),
         ];
-        let overlap = overlap_is_union_only(&base_files, &head_files, &allowed).unwrap();
+        let overlap = resolvable_overlap(&base_files, &head_files, &allowed).unwrap();
         assert_eq!(
             overlap,
-            BTreeSet::from(["server/src/cissa_server/sql/ORDER".to_owned()])
+            BTreeSet::from([
+                "server/src/cissa_server/ask.py".to_owned(),
+                "server/src/cissa_server/sql/ORDER".to_owned(),
+            ])
         );
 
-        let mixed_head = vec![
+        let added_both = vec![
             cmp_file("server/src/cissa_server/sql/ORDER", "modified", Some("h1")),
             cmp_file("server/src/cissa_server/sql/a.sql", "added", Some("h3")),
         ];
-        assert!(overlap_is_union_only(&base_files, &mixed_head, &allowed).is_none());
+        assert!(resolvable_overlap(&base_files, &added_both, &allowed).is_none());
 
         let deleted_head = vec![cmp_file(
             "server/src/cissa_server/sql/ORDER",
             "removed",
             None,
         )];
-        assert!(overlap_is_union_only(&base_files, &deleted_head, &allowed).is_none());
+        assert!(resolvable_overlap(&base_files, &deleted_head, &allowed).is_none());
+
+        let no_union = vec![cmp_file(
+            "server/src/cissa_server/ask.py",
+            "modified",
+            Some("h2"),
+        )];
+        assert!(resolvable_overlap(&base_files, &no_union, &allowed).is_none());
+    }
+
+    #[test]
+    fn three_way_merge_combines_disjoint_hunks_and_refuses_conflicts() {
+        let base = "a\nb\nc\nd\ne\nf\n";
+        let ours = "a\nB\nc\nd\ne\nf\n";
+        let theirs = "a\nb\nc\nd\nE\nf\n";
+        assert_eq!(
+            three_way_merge_text(base, ours, theirs).as_deref(),
+            Some("a\nB\nc\nd\nE\nf\n")
+        );
+
+        assert_eq!(
+            three_way_merge_text(base, ours, ours).as_deref(),
+            Some("a\nB\nc\nd\ne\nf\n")
+        );
+
+        let conflict = "a\nB2\nc\nd\ne\nf\n";
+        assert_eq!(three_way_merge_text(base, ours, conflict), None);
+
+        let adjacent = "a\nb\nC\nd\ne\nf\n";
+        assert_eq!(three_way_merge_text(base, ours, adjacent), None);
     }
 }
