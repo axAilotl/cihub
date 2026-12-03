@@ -1618,3 +1618,55 @@ fn a_busy_queue_reads_its_target_head_every_5_minutes() {
 
     assert_eq!(w.reconcile().desired.target_read, Some(minute));
 }
+
+#[test]
+fn fail_fast_on_any_check_failure_evicts_before_rollup_finishes() {
+    let mut settings = world().settings;
+    settings.fail_fast_on_any_check_failure.value = true;
+    settings.failure_budget_retries.value = 0;
+
+    let mut w = World::new(settings);
+    w.submit(1, Priority::MEDIUM);
+    let run = w.run(1).unwrap();
+    w.assemble(run);
+    let sha = format!("test-{run}");
+
+    let report = |name: &str, conclusion: CheckConclusion| EventKind::CheckObserved {
+        test_sha: sha.clone(),
+        check: CheckReport {
+            name: name.into(),
+            kind: CheckKind::Check,
+            status: CheckStatus::Completed,
+            conclusion: Some(conclusion),
+            details_url: None,
+            started_at: None,
+            completed_at: None,
+        },
+    };
+
+    // Neutral/skipped non-required checks do not trip fail-fast.
+    w.fact(Actor::System, report("Greptile Security", CheckConclusion::Neutral));
+    w.fact(Actor::System, report("Web compiles", CheckConclusion::Skipped));
+    assert_eq!(w.snapshot.runs[&run].status, RunStatus::InProgress);
+
+    // Any non-required check concluding Failure fails the run immediately and names it.
+    w.fact(
+        Actor::System,
+        report("Firmware contract tests", CheckConclusion::Failure),
+    );
+    let failed_event = w.log.iter().rev().find_map(|e| match &e.kind {
+        EventKind::RunTransitioned {
+            run_id,
+            to: RunStatus::Failed,
+            failure_causing_statuses,
+            ..
+        } if *run_id == run => Some(failure_causing_statuses.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        failed_event,
+        Some(vec!["Firmware contract tests".to_owned()])
+    );
+    assert_eq!(w.ended().get(&1), Some(&ItemState::Failed));
+    assert_replays(&w);
+}

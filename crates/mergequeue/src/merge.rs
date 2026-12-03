@@ -3,6 +3,7 @@
 //! projection first, so that a decision that changed since the request merges
 //! nothing (principle III).
 
+use cihub_conditions::Attribute;
 use cihub_config::QueueSettings;
 use cihub_domain::{
     Actor, EventKind, ItemId, ItemState, JobClass, JobError, MergeCommitTitle, MergeMethod,
@@ -135,7 +136,12 @@ pub(crate) async fn merge_pr(
 ) -> Result<(), Failure> {
     let request: MergePr = read_payload(job)?;
     let target = target_of(pool, job).await?;
-    let settings = target.settings()?;
+    let config = target.config()?;
+    let check_review_threads = config.as_ref().is_some_and(|cfg| {
+        cfg.queue_conditions(&target.target_branch)
+            .uses(Attribute::ReviewThreadsUnresolved)
+    });
+    let settings = target.settings_in(config.as_ref())?;
     let item_id = request.item_id;
 
     let Some(item) = item_to_merge(pool, &request).await? else {
@@ -144,7 +150,15 @@ pub(crate) async fn merge_pr(
     };
 
     let settings = settings.of_profile(item.profile.as_deref());
-    let landed = land(scm, settings, &target, &request, job.class).await;
+    let landed = land(
+        scm,
+        settings,
+        &target,
+        &request,
+        job.class,
+        check_review_threads,
+    )
+    .await;
     let scm_error = landed.as_ref().err().map(|err| error_chain(err));
     let failed = |error| EventKind::MergeFailed {
         item_id,
@@ -165,6 +179,15 @@ pub(crate) async fn merge_pr(
             info!(reason = "target_moved", "merge.skipped");
 
             failed(JobError::TargetMoved)
+        }
+        Ok(Landed::UnresolvedReviewThreads) => {
+            warn!(
+                pr = request.pr_number,
+                reason = "unresolved_review_threads",
+                "merge.blocked_by_review_threads"
+            );
+
+            failed(JobError::BranchProtectionUnmet)
         }
         Ok(Landed::Unavailable) => {
             info!(reason = "direct_merge_unavailable", "direct_merge.skipped");
@@ -194,6 +217,9 @@ enum Landed {
     /// The head of the target is not the one on which the run expects the
     /// merge: nothing merged.
     TargetMoved,
+    /// Unresolved review threads appeared after admission while `queue_conditions`
+    /// requires review threads to be resolved.
+    UnresolvedReviewThreads,
 }
 
 /// Reads the PR, then merges it with the method of the settings. A PR
@@ -205,6 +231,7 @@ async fn land(
     target: &QueueTarget,
     request: &MergePr,
     class: JobClass,
+    check_review_threads: bool,
 ) -> Result<Landed, ScmError> {
     let pr = scm
         .pull_request(&target.repo, request.pr_number, class)
@@ -212,6 +239,15 @@ async fn land(
 
     if pr.state == PrState::Merged {
         return Ok(Landed::AlreadyMerged);
+    }
+
+    if check_review_threads {
+        let unresolved = scm
+            .unresolved_threads(&target.repo, request.pr_number, class)
+            .await?;
+        if !unresolved.is_empty() {
+            return Ok(Landed::UnresolvedReviewThreads);
+        }
     }
 
     if request.run_id.is_none() && !direct_merge_possible(scm, settings, target, &pr, class).await?

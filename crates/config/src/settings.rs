@@ -86,6 +86,13 @@ settings! {
     /// Largest batch; a batch starts when full or after the wait.
     batching_size: u32 = 4;
     batching_max_wait_minutes: u32 = 5;
+    /// Minimum pending items in the queue before batching engages; below this,
+    /// items run solo immediately without waiting for `batching.max_wait_minutes`.
+    batching_min_queue_depth: u32 = 1;
+    /// When true, any check on the test commit that concludes `failure` or
+    /// `timed_out` fails the run immediately instead of waiting for rollup
+    /// checks in `required_statuses` to finish.
+    fail_fast_on_any_check_failure: bool = false;
     failure_budget_retries: u32 = 1;
     optimistic_merging: bool = false;
     pending_failure_depth: u32 = 0;
@@ -265,7 +272,12 @@ impl Layer {
             (
                 &self.batching_max_wait_minutes,
                 "batching.max_wait_minutes",
-                1..=60,
+                0..=60,
+            ),
+            (
+                &self.batching_min_queue_depth,
+                "batching.min_queue_depth",
+                1..=100,
             ),
             (
                 &self.failure_budget_retries,

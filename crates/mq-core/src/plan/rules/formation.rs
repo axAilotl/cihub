@@ -115,7 +115,12 @@ pub(in crate::plan) fn next_group<'a>(
 
     let first = order[index];
     let settings = settings.of_profile(first.profile.as_deref());
-    if !settings.batching_enabled.value || first.no_batch {
+    let min_depth = usize::try_from(settings.batching_min_queue_depth.value).unwrap_or(1);
+    let pending_count = order
+        .iter()
+        .filter(|i| i.state == ItemState::Pending)
+        .count();
+    if !settings.batching_enabled.value || first.no_batch || pending_count < min_depth {
         return Some(Next::Form {
             index,
             members: vec![first],

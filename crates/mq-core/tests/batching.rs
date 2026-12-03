@@ -738,3 +738,37 @@ fn a_batch_member_conflicting_with_a_passing_earlier_member_is_isolated_cleanly(
     assert_eq!(ended(&w, ItemState::Failed), vec![2]);
     assert_replays(&w);
 }
+
+#[test]
+fn min_queue_depth_runs_solo_below_threshold_and_batches_during_bursts() {
+    let mut settings = world(3, 1).settings;
+    settings.batching_min_queue_depth.value = 3;
+    settings.batching_max_wait_minutes.value = 0;
+    let mut w = World::new(settings);
+
+    // Below threshold (1 pending < 3): starts solo immediately with zero wait.
+    w.submit(1, Priority::MEDIUM);
+    assert_eq!(groups(&w), vec![(GroupKind::Single, vec![1])]);
+
+    // While PR 1 is testing, 3 more PRs arrive (burst >= min_queue_depth 3).
+    w.submit(2, Priority::MEDIUM);
+    w.submit(3, Priority::MEDIUM);
+    w.submit(4, Priority::MEDIUM);
+    // Still solo lane (window 1): only PR 1 is active.
+    assert_eq!(groups(&w).len(), 1);
+
+    // Once PR 1 finishes and merges, the 3 pending PRs pack into a single batch immediately.
+    let run1 = w.run(1).unwrap();
+    w.assemble(run1);
+    w.report_run(run1, CheckConclusion::Success);
+    w.merge_all();
+
+    assert_eq!(
+        formed_since(&w, 0),
+        vec![
+            (GroupKind::Single, vec![1]),
+            (GroupKind::Batch, vec![2, 3, 4]),
+        ]
+    );
+    assert_replays(&w);
+}

@@ -31,10 +31,19 @@ pub(in crate::plan) fn run_conclusion(
             let checks = s.checks.get(&run.id);
             let observed = checks.into_iter().flat_map(|c| c.values());
 
+            let fail_fast = settings.fail_fast_on_any_check_failure.value;
             let failing: Vec<_> = observed
                 .clone()
-                .filter(|o| o.value.required)
-                .filter(|o| o.value.conclusion.is_some_and(|c| !c.is_passing()))
+                .filter(|o| {
+                    o.value.conclusion.is_some_and(|c| {
+                        if o.value.required {
+                            !c.is_passing()
+                        } else {
+                            fail_fast
+                                && matches!(c, CheckConclusion::Failure | CheckConclusion::TimedOut)
+                        }
+                    })
+                })
                 .collect();
 
             if let Some(first) = failing.first() {

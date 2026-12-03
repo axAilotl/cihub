@@ -148,6 +148,7 @@ struct RawQueue {
     trigger: Value<Trigger>,
     update_method: Value<UpdateMethod>,
     batching: Option<RawBatching>,
+    fail_fast_on_any_check_failure: Value<bool>,
     failure_budget: Option<RawFailureBudget>,
     optimistic_merging: Value<bool>,
     pending_failure_depth: Value<u32>,
@@ -180,6 +181,7 @@ struct RawBatching {
     enabled: Value<bool>,
     size: Value<u32>,
     max_wait_minutes: Value<u32>,
+    min_queue_depth: Value<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -340,6 +342,7 @@ fn profile(
         batching_enabled: setting(batching.enabled),
         batching_size: setting(batching.size),
         batching_max_wait_minutes: setting(batching.max_wait_minutes),
+        batching_min_queue_depth: setting(batching.min_queue_depth),
         failure_budget_retries: setting(raw.failure_budget.unwrap_or_default().retries),
         ..Layer::default()
     };
@@ -382,6 +385,8 @@ fn layer(raw: RawQueue) -> Result<Layer, ConfigError> {
         batching_enabled: setting(batching.enabled),
         batching_size: setting(batching.size),
         batching_max_wait_minutes: setting(batching.max_wait_minutes),
+        batching_min_queue_depth: setting(batching.min_queue_depth),
+        fail_fast_on_any_check_failure: setting(raw.fail_fast_on_any_check_failure),
         failure_budget_retries: setting(raw.failure_budget.unwrap_or_default().retries),
         optimistic_merging: setting(raw.optimistic_merging),
         pending_failure_depth: setting(raw.pending_failure_depth),

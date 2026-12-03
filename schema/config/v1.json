@@ -144,10 +144,20 @@
         "max_wait_minutes": {
           "description": "Longest wait for a batch to fill. Default 5.",
           "type": "integer",
-          "minimum": 1,
+          "minimum": 0,
           "maximum": 60
+        },
+        "min_queue_depth": {
+          "description": "Minimum pending PRs in the queue before batching engages; below this, PRs run solo immediately. Default 1.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
         }
       }
+    },
+    "fail_fast_on_any_check_failure": {
+      "description": "When true, any check on the test commit that concludes failure or timed_out fails the run immediately instead of waiting for rollup checks in required_statuses. Default false.",
+      "type": "boolean"
     },
     "failure_budget": {
       "description": "Retries before a PR fails.",
@@ -357,6 +367,9 @@
         "batching": {
           "$ref": "#/definitions/batching"
         },
+        "fail_fast_on_any_check_failure": {
+          "$ref": "#/definitions/fail_fast_on_any_check_failure"
+        },
         "failure_budget": {
           "$ref": "#/definitions/failure_budget"
         },
@@ -456,6 +469,9 @@
         },
         "batching": {
           "$ref": "#/definitions/batching"
+        },
+        "fail_fast_on_any_check_failure": {
+          "$ref": "#/definitions/fail_fast_on_any_check_failure"
         },
         "failure_budget": {
           "$ref": "#/definitions/failure_budget"
