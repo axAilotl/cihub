@@ -254,12 +254,19 @@ impl RepoCalls for Sim {
     ) -> ScmFuture<'a, UnionMergeOutcome> {
         self.call_on_repo(ScmMethod::ResolveUnionConflict, repo, class, |ctx| {
             let current = ctx.repo.branch_head(branch)?;
-            if current != head_sha {
+            let (updating_head, parents) = if current == head_sha {
+                (true, vec![head_sha.to_owned(), base_sha.to_owned()])
+            } else if current == base_sha {
+                (false, vec![base_sha.to_owned(), head_sha.to_owned()])
+            } else {
                 return Err(ScmError::NotFastForward);
-            }
+            };
             ctx.repo.tree(base_sha)?;
             ctx.repo.tree(head_sha)?;
-            if ctx.repo.is_ancestor(base_sha, head_sha) {
+            if updating_head && ctx.repo.is_ancestor(base_sha, head_sha) {
+                return Ok(UnionMergeOutcome::AlreadyUpToDate);
+            }
+            if !updating_head && ctx.repo.is_ancestor(head_sha, base_sha) {
                 return Ok(UnionMergeOutcome::AlreadyUpToDate);
             }
             if union_files.is_empty() {
@@ -271,7 +278,7 @@ impl RepoCalls for Sim {
             else {
                 return Ok(UnionMergeOutcome::NotUnionResolvable);
             };
-            let merged = ctx.new_commit(vec![head_sha.to_owned(), base_sha.to_owned()], tree);
+            let merged = ctx.new_commit(parents, tree);
             ctx.move_branch(branch, Some(&merged), &bot());
             Ok(UnionMergeOutcome::Updated { sha: merged })
         })

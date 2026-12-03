@@ -11,7 +11,7 @@ use cihub_domain::{
 };
 use cihub_mq_core::Merge;
 use cihub_platform::{Job, MAX_ATTEMPTS, error_chain};
-use cihub_scm::{PrMerge, PrSnapshot, Scm, ScmError};
+use cihub_scm::{PrMerge, PrSnapshot, Scm, ScmError, UnionMergeOutcome};
 use cihub_store::{PgPool, begin_system};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -283,13 +283,13 @@ async fn land(
     // A commit between the head of the run and the real head was never tested
     // with the PR (`specs/tla/MergeGuard.tla`). The read comes last, so that
     // the window until the merge stays short: the SCM cannot close it.
-    if let Some(expected) = &request.expected_head {
-        let head = scm
-            .branch_head(&target.repo, &target.target_branch, class)
-            .await?;
-        if head.as_deref() != Some(expected.as_str()) {
-            return Ok(Landed::TargetMoved);
-        }
+    let base_head = scm
+        .branch_head(&target.repo, &target.target_branch, class)
+        .await?;
+    if let Some(expected) = &request.expected_head
+        && base_head.as_deref() != Some(expected.as_str())
+    {
+        return Ok(Landed::TargetMoved);
     }
 
     match scm.merge_pr(&target.repo, &merge, class).await {
@@ -297,6 +297,41 @@ async fn land(
         Err(ScmError::NotFastForward) => Err(ScmError::Unavailable(
             "the target moved: not a fast forward".into(),
         )),
+        Err(ScmError::MergeRejected(reason))
+            if method == MergeMethod::MergeCommit
+                && !settings.union_merge_files.value.is_empty()
+                && pr.state == PrState::Open
+                && pr.head_sha == request.head_sha =>
+        {
+            let Some(base_sha) = base_head.as_deref() else {
+                return Err(ScmError::MergeRejected(reason));
+            };
+            match scm
+                .resolve_union_conflict(
+                    &target.repo,
+                    &target.target_branch,
+                    base_sha,
+                    &request.head_sha,
+                    &settings.union_merge_files.value,
+                    &merge.title,
+                    class,
+                )
+                .await
+            {
+                Ok(UnionMergeOutcome::Updated { sha }) => {
+                    info!(
+                        pr = request.pr_number,
+                        merged_sha = sha,
+                        "pr.merged_via_union_conflict"
+                    );
+                    Ok(Landed::Merged(sha))
+                }
+                Ok(UnionMergeOutcome::AlreadyUpToDate) => Ok(Landed::AlreadyMerged),
+                Ok(UnionMergeOutcome::NotUnionResolvable) => Err(ScmError::MergeRejected(reason)),
+                Err(ScmError::NotFastForward) => Ok(Landed::TargetMoved),
+                Err(err) => Err(err),
+            }
+        }
         other => other.map(Landed::Merged),
     }
 }

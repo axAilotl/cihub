@@ -9,8 +9,8 @@ use std::fmt::Write;
 
 use cihub_config::{QueueSettings, RepoConfig};
 use cihub_domain::{
-    Actor, BranchProtectionInjection, ConflictCulprit, EventKind, JobClass, JobError, PrState,
-    RequiredStatusesSource, RunId, RunStatus, Trigger, run_of_test_branch, temp_branch,
+    Actor, BranchProtectionInjection, ConflictCulprit, EventKind, JobClass, JobError, MergeMethod,
+    PrState, RequiredStatusesSource, RunId, RunStatus, Trigger, run_of_test_branch, temp_branch,
 };
 use cihub_mq_core::{Head, TestBranch};
 use cihub_platform::{Job, MAX_ATTEMPTS, enqueue_job, error_chain};
@@ -341,10 +341,17 @@ impl Assembly<'_> {
                 MergeIntoRef::Merged { sha } => current = sha,
                 MergeIntoRef::AlreadyContained => {}
                 MergeIntoRef::Conflict => {
-                    return Err(Step::Wait(format!(
-                        "predecessor #{} conflicts with the test branch: its own run decides",
-                        head.pr_number
-                    )));
+                    if let Some(sha) = self
+                        .try_union_merge_into_temp(&temp, &current, head)
+                        .await?
+                    {
+                        current = sha;
+                    } else {
+                        return Err(Step::Wait(format!(
+                            "predecessor #{} conflicts with the test branch: its own run decides",
+                            head.pr_number
+                        )));
+                    }
                 }
             }
         }
@@ -368,6 +375,13 @@ impl Assembly<'_> {
                     ));
                 }
                 MergeIntoRef::Conflict => {
+                    if let Some(sha) = self
+                        .try_union_merge_into_temp(&temp, &current, head)
+                        .await?
+                    {
+                        current = sha;
+                        continue;
+                    }
                     let culprit = self.culprit(&temp, head, earlier).await?;
                     if culprit == Some(ConflictCulprit::BaseBranch)
                         && let Some(new_sha) = self.try_resolve_union_conflict(head).await?
@@ -448,6 +462,46 @@ impl Assembly<'_> {
         }
 
         Ok(None)
+    }
+
+    async fn try_union_merge_into_temp(
+        &self,
+        temp: &str,
+        current: &str,
+        head: &Head,
+    ) -> Result<Option<String>, ScmError> {
+        if self.settings.merge_method.value != MergeMethod::MergeCommit
+            || self.settings.union_merge_files.value.is_empty()
+        {
+            return Ok(None);
+        }
+        let message = format!(
+            "CIHub merge queue: merge #{} into {} (union merge)",
+            head.pr_number, self.request.test_branch
+        );
+        match self
+            .scm
+            .resolve_union_conflict(
+                &self.target.repo,
+                temp,
+                current,
+                &head.sha,
+                &self.settings.union_merge_files.value,
+                &message,
+                self.class,
+            )
+            .await?
+        {
+            UnionMergeOutcome::Updated { sha } => {
+                info!(
+                    pr = head.pr_number,
+                    merged_sha = sha,
+                    "assembly.union_merged_into_temp"
+                );
+                Ok(Some(sha))
+            }
+            UnionMergeOutcome::AlreadyUpToDate | UnionMergeOutcome::NotUnionResolvable => Ok(None),
+        }
     }
 
     async fn try_resolve_union_conflict(&self, member: &Head) -> Result<Option<String>, ScmError> {
@@ -1154,6 +1208,52 @@ mod tests {
                 Some(23),
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn batch_members_conflicting_only_on_union_merge_file_assemble_together() {
+        let (sim, target, root) = world();
+        let order = "server/src/cissa_server/sql/ORDER";
+        let base = sim
+            .commit(&target.repo, &root, &[(order, Some("0001-init\n"))])
+            .unwrap();
+        sim.push(&target.repo, "main", &base, &bot()).unwrap();
+
+        let m1 = head(
+            &sim,
+            &target,
+            &base,
+            31,
+            &[(order, Some("0001-init\nm1\n")), ("m1.sql", Some("-- m1"))],
+        );
+        let m2 = head(
+            &sim,
+            &target,
+            &base,
+            32,
+            &[(order, Some("0001-init\nm2\n")), ("m2.sql", Some("-- m2"))],
+        );
+        let m3 = head(
+            &sim,
+            &target,
+            &base,
+            33,
+            &[(order, Some("0001-init\nm3\n")), ("m3.sql", Some("-- m3"))],
+        );
+        let cfg = settings(|l| {
+            l.merge_method = Some(Setting::new(MergeMethod::MergeCommit));
+            l.union_merge_files = Some(Setting::new(vec![order.to_owned()]));
+        });
+
+        let assembled = build(&sim, &cfg, &target, &request(&base, vec![], vec![m1, m2, m3]))
+            .await
+            .unwrap();
+        let merged_order = sim
+            .file(&target.repo, &assembled.test_sha, order, JobClass::Speculate)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged_order, "0001-init\nm1\nm2\nm3\n");
     }
 
     #[tokio::test]

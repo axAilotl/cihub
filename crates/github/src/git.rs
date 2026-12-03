@@ -430,11 +430,19 @@ pub(crate) async fn resolve_union_conflict(
     if union_files.is_empty() {
         return Ok(UnionMergeOutcome::NotUnionResolvable);
     }
-    if branch_head(app, repo, branch, class).await?.as_deref() != Some(head_sha) {
+    let current_tip = branch_head(app, repo, branch, class).await?;
+    let (updating_head, parents) = if current_tip.as_deref() == Some(head_sha) {
+        (true, [head_sha, base_sha])
+    } else if current_tip.as_deref() == Some(base_sha) {
+        (false, [base_sha, head_sha])
+    } else {
         return Err(ScmError::NotFastForward);
-    }
+    };
     let head_cmp = compare_commits(app, repo, base_sha, head_sha, class).await?;
-    if matches!(head_cmp.status.as_str(), "identical" | "ahead") {
+    if updating_head && matches!(head_cmp.status.as_str(), "identical" | "ahead") {
+        return Ok(UnionMergeOutcome::AlreadyUpToDate);
+    }
+    if !updating_head && matches!(head_cmp.status.as_str(), "identical" | "behind") {
         return Ok(UnionMergeOutcome::AlreadyUpToDate);
     }
     let merge_base = head_cmp.merge_base_commit.sha;
@@ -469,8 +477,7 @@ pub(crate) async fn resolve_union_conflict(
         return Ok(UnionMergeOutcome::NotUnionResolvable);
     };
     let new_tree = create_tree(app, repo, &base_tree, &entries, class).await?;
-    let new_commit =
-        create_commit(app, repo, message, &new_tree, &[head_sha, base_sha], class).await?;
+    let new_commit = create_commit(app, repo, message, &new_tree, &parents, class).await?;
     set_branch(
         app,
         repo,
