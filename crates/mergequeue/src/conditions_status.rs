@@ -11,7 +11,7 @@ use cihub_store::{PgPool, begin_system};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgConnection;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use tracing::info;
 
 use crate::MergeQueueError;
@@ -27,9 +27,16 @@ pub(crate) const OBSERVE_PR: &str = "observe_pr";
 pub(crate) const OBSERVE_OPEN_PRS: &str = "observe_open_prs";
 pub(crate) const PUBLISH_CONDITIONS: &str = "publish_conditions";
 
+/// Backoff delays (in seconds) before re-reading PRs whose SCM mergeability
+/// was `Unknown` (`BlockReason::Undetermined`), e.g. right after a push to the
+/// target branch while GitHub recomputes mergeability.
+const UNDETERMINED_RETRY_DELAYS_SECS: [i64; 4] = [15, 30, 60, 120];
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct ObservePr {
     prs: Vec<u64>,
+    #[serde(default)]
+    attempt: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +66,16 @@ pub(crate) async fn observe_jobs(
     subject: &str,
     prs: &[u64],
 ) -> Result<Vec<Job>, MergeQueueError> {
+    observe_jobs_with_attempt(conn, target, subject, prs, 0).await
+}
+
+async fn observe_jobs_with_attempt(
+    conn: &mut PgConnection,
+    target: &QueueTarget,
+    subject: &str,
+    prs: &[u64],
+    attempt: u8,
+) -> Result<Vec<Job>, MergeQueueError> {
     let numbers: Vec<i64> = prs.iter().filter_map(|n| i64::try_from(*n).ok()).collect();
     let unread: Vec<i64> = sqlx::query_scalar(
         "SELECT pr FROM unnest($2::bigint[]) AS p (pr)
@@ -81,7 +98,10 @@ pub(crate) async fn observe_jobs(
         .enumerate()
         .map(|(chunk, prs)| {
             let key = format!("{OBSERVE_PR}:{}-{subject}-{chunk}:1", target.queue_id);
-            let payload = json!(ObservePr { prs: prs.to_vec() });
+            let payload = json!(ObservePr {
+                prs: prs.to_vec(),
+                attempt,
+            });
             job(target, key, OBSERVE_PR, JobClass::Repair, payload)
         })
         .collect())
@@ -244,6 +264,7 @@ pub(crate) async fn observe(
         now,
     };
     let mut statuses = Vec::with_capacity(prs.len());
+    let mut undetermined = Vec::new();
 
     for pr in &prs {
         // The draft PR of a run is the queue's own, not a PR to admit.
@@ -272,6 +293,9 @@ pub(crate) async fn observe(
             .collect();
 
         blocks.extend(waits);
+        if blocks.contains(&BlockReason::Undetermined) {
+            undetermined.push(pr.number);
+        }
         let (state, description) = status_of(&blocks);
         statuses.push((
             pr.number,
@@ -311,8 +335,36 @@ pub(crate) async fn observe(
         }
     }
 
+    schedule_undetermined_retries(&mut tx, &target, &undetermined, request.attempt, now).await?;
+
     tx.commit().await?;
 
+    Ok(())
+}
+
+/// Schedules a bounded delayed re-read for PRs whose SCM mergeability was still
+/// `Unknown` (`BlockReason::Undetermined`), so `CIHub Conditions` resolves once
+/// GitHub finishes recomputing mergeability after a target branch push.
+async fn schedule_undetermined_retries(
+    conn: &mut PgConnection,
+    target: &QueueTarget,
+    undetermined: &[u64],
+    attempt: u8,
+    now: OffsetDateTime,
+) -> Result<(), Failure> {
+    if undetermined.is_empty() {
+        return Ok(());
+    }
+    let Some(&delay_secs) = UNDETERMINED_RETRY_DELAYS_SECS.get(usize::from(attempt)) else {
+        return Ok(());
+    };
+    let next_attempt = attempt + 1;
+    let run_after = now + Duration::seconds(delay_secs);
+    let subject = format!("undetermined-retry-{next_attempt}-{}", window(run_after));
+    for retry in observe_jobs_with_attempt(conn, target, &subject, undetermined, next_attempt).await?
+    {
+        enqueue_job(conn, &retry, run_after, now).await?;
+    }
     Ok(())
 }
 
