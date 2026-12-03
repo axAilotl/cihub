@@ -107,6 +107,10 @@ settings! {
     state_labels_enabled: bool = false;
     /// A push on a PR in the queue submits it again at the end of the queue.
     resubmit_on_push: bool = false;
+    /// Append-only/manifest repository paths whose merge conflicts with the
+    /// target branch CIHub may resolve by line-wise union merge onto the PR
+    /// branch when `resubmit_on_push` is enabled.
+    union_merge_files: Vec<String> = Vec::new();
     keep_test_branches_minutes: u32 = 0;
     /// Test branches are `<prefix>-merge/` and `<prefix>-temp/`.
     branch_prefix: String = "cihub".to_owned();
@@ -326,8 +330,36 @@ impl Layer {
             check_required_statuses(names, *at)?;
         }
 
+        if let Some(Setting { value: paths, at }) = &self.union_merge_files {
+            check_union_merge_files(paths, *at)?;
+        }
+
         Ok(())
     }
+}
+
+fn check_union_merge_files(paths: &[String], at: Option<Position>) -> Result<(), ConfigError> {
+    let mut seen = HashSet::new();
+    for path in paths {
+        let invalid = path.trim().is_empty()
+            || path.starts_with('/')
+            || path.contains('\\')
+            || path.split('/').any(|part| part.is_empty() || part == "..");
+        if invalid {
+            return Err(ConfigError::parsing(
+                at,
+                format!("union_merge_files has an invalid path: `{path}`"),
+            ));
+        }
+        if !seen.insert(path) {
+            return Err(ConfigError::parsing(
+                at,
+                format!("union_merge_files has a duplicate path: `{path}`"),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn check_required_statuses(names: &[String], at: Option<Position>) -> Result<(), ConfigError> {
@@ -490,5 +522,33 @@ mod tests {
         let error = QueueSettings::resolve(&queue, &Layer::default()).unwrap_err();
 
         assert_eq!(error.kind, ConfigErrorKind::BadRequiredStatuses);
+    }
+
+    #[test]
+    fn validates_union_merge_files() {
+        let valid = Layer {
+            union_merge_files: Some(Setting::new(vec![
+                "server/src/cissa_server/sql/ORDER".into(),
+            ])),
+            ..Layer::default()
+        };
+        let resolved = QueueSettings::resolve(&valid, &Layer::default()).unwrap();
+        assert_eq!(
+            resolved.union_merge_files.value,
+            vec!["server/src/cissa_server/sql/ORDER".to_owned()]
+        );
+
+        for bad in [
+            vec![String::new()],
+            vec!["/abs/path".into()],
+            vec!["a/../b".into()],
+            vec!["a/b".into(), "a/b".into()],
+        ] {
+            let layer = Layer {
+                union_merge_files: Some(Setting::new(bad)),
+                ..Layer::default()
+            };
+            assert!(QueueSettings::resolve(&layer, &Layer::default()).is_err());
+        }
     }
 }

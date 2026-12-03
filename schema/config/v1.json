@@ -234,6 +234,15 @@
       "description": "A push on a queued PR submits it again at the end of the queue. Default false.",
       "type": "boolean"
     },
+    "union_merge_files": {
+      "description": "Repository-relative paths whose merge conflicts with the target branch CIHub may resolve automatically by line-wise union merge onto the PR branch when resubmit_on_push is true. Default empty.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
     "keep_test_branches_minutes": {
       "description": "How long a test branch stays after its test. Default 0.",
       "type": "integer",
@@ -403,6 +412,9 @@
         "resubmit_on_push": {
           "$ref": "#/definitions/resubmit_on_push"
         },
+        "union_merge_files": {
+          "$ref": "#/definitions/union_merge_files"
+        },
         "keep_test_branches_minutes": {
           "$ref": "#/definitions/keep_test_branches_minutes"
         },
@@ -505,6 +517,9 @@
         },
         "resubmit_on_push": {
           "$ref": "#/definitions/resubmit_on_push"
+        },
+        "union_merge_files": {
+          "$ref": "#/definitions/union_merge_files"
         },
         "keep_test_branches_minutes": {
           "$ref": "#/definitions/keep_test_branches_minutes"

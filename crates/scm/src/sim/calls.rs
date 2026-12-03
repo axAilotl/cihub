@@ -13,7 +13,8 @@ use crate::{
     MAX_PRS_PER_READ, MergeIntoRef, PersonCalls, PrMerge, PrSnapshot, RecentDelivery, RepoCalls,
     RepoRef, RequiredChecks, ScmAccount, ScmAccountProfile, ScmError, ScmFuture, ScmInstallation,
     ScmMember, ScmMembership, ScmPersonReach, ScmPersonRepo, ScmPersonToken, ScmRepo, ScmUser,
-    SetupFinding, SignInCode, SignInRequest, SignedIn, StatusUpdate, code_challenge,
+    SetupFinding, SignInCode, SignInRequest, SignedIn, StatusUpdate, UnionMergeOutcome,
+    code_challenge,
 };
 
 impl RepoCalls for Sim {
@@ -238,6 +239,41 @@ impl RepoCalls for Sim {
             ctx.move_branch(branch, Some(&merged), &bot());
 
             Ok(MergeIntoRef::Merged { sha: merged })
+        })
+    }
+
+    fn resolve_union_conflict<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        branch: &'a str,
+        base_sha: &'a str,
+        head_sha: &'a str,
+        union_files: &'a [String],
+        _message: &'a str,
+        class: JobClass,
+    ) -> ScmFuture<'a, UnionMergeOutcome> {
+        self.call_on_repo(ScmMethod::ResolveUnionConflict, repo, class, |ctx| {
+            let current = ctx.repo.branch_head(branch)?;
+            if current != head_sha {
+                return Err(ScmError::NotFastForward);
+            }
+            ctx.repo.tree(base_sha)?;
+            ctx.repo.tree(head_sha)?;
+            if ctx.repo.is_ancestor(base_sha, head_sha) {
+                return Ok(UnionMergeOutcome::AlreadyUpToDate);
+            }
+            if union_files.is_empty() {
+                return Ok(UnionMergeOutcome::NotUnionResolvable);
+            }
+            let Some(tree) = ctx
+                .repo
+                .merged_tree_with_union(base_sha, head_sha, union_files)?
+            else {
+                return Ok(UnionMergeOutcome::NotUnionResolvable);
+            };
+            let merged = ctx.new_commit(vec![head_sha.to_owned(), base_sha.to_owned()], tree);
+            ctx.move_branch(branch, Some(&merged), &bot());
+            Ok(UnionMergeOutcome::Updated { sha: merged })
         })
     }
 

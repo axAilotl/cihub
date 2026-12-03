@@ -78,5 +78,6 @@ pub use person::{
 pub use repo::{
     BranchMove, CommitStatus, DraftPr, MAX_CHECKS_PER_READ, MAX_OPEN_PRS, MAX_PRS_PER_READ,
     MergeIntoRef, PrMerge, PrSnapshot, RepoCalls, RequiredChecks, SetupFinding, StatusUpdate,
+    UnionMergeOutcome, union_merge_text,
 };
 pub use scm::{ConnectionRef, RepoRef, Scm, ScmFuture, ScmUser};

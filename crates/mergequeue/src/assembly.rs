@@ -9,12 +9,14 @@ use std::fmt::Write;
 
 use cihub_config::{QueueSettings, RepoConfig};
 use cihub_domain::{
-    Actor, BranchProtectionInjection, ConflictCulprit, EventKind, JobClass, JobError,
+    Actor, BranchProtectionInjection, ConflictCulprit, EventKind, JobClass, JobError, PrState,
     RequiredStatusesSource, RunId, RunStatus, Trigger, run_of_test_branch, temp_branch,
 };
 use cihub_mq_core::{Head, TestBranch};
-use cihub_platform::{Job, MAX_ATTEMPTS, error_chain};
-use cihub_scm::{BranchMove, DraftPr, MergeIntoRef, RequiredChecks, Scm, ScmError};
+use cihub_platform::{Job, MAX_ATTEMPTS, enqueue_job, error_chain};
+use cihub_scm::{
+    BranchMove, DraftPr, MergeIntoRef, RequiredChecks, Scm, ScmError, UnionMergeOutcome,
+};
 use cihub_store::{PgPool, begin_system};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,7 +25,9 @@ use tracing::{info, warn};
 
 use crate::MergeQueueError;
 use crate::config::read_config_file;
-use crate::jobs::{Failure, give_back_facts, is_own_context, job, read_payload, target_of};
+use crate::jobs::{
+    Failure, give_back_facts, is_own_context, job, read_payload, refresh_after, target_of,
+};
 use crate::target::QueueTarget;
 
 pub(crate) const ASSEMBLE_TEST_BRANCH: &str = "assemble_test_branch";
@@ -228,6 +232,10 @@ pub(crate) enum Step {
     /// A predecessor conflicts: its own run decides, this one waits for the
     /// queue to restart it without that predecessor.
     Wait(String),
+    /// A member's base-branch conflict on union-mergeable files was resolved
+    /// directly onto its PR branch; refresh the PR so `resubmit_on_push`
+    /// queues the updated head.
+    BranchUpdated { pr_number: u64, new_sha: String },
 }
 
 impl From<ScmError> for Step {
@@ -361,6 +369,14 @@ impl Assembly<'_> {
                 }
                 MergeIntoRef::Conflict => {
                     let culprit = self.culprit(&temp, head, earlier).await?;
+                    if culprit == Some(ConflictCulprit::BaseBranch)
+                        && let Some(new_sha) = self.try_resolve_union_conflict(head).await?
+                    {
+                        return Err(Step::BranchUpdated {
+                            pr_number: head.pr_number,
+                            new_sha,
+                        });
+                    }
                     return Err(Step::GiveUp(
                         JobError::MergeConflict,
                         culprit,
@@ -434,6 +450,48 @@ impl Assembly<'_> {
         Ok(None)
     }
 
+    async fn try_resolve_union_conflict(&self, member: &Head) -> Result<Option<String>, ScmError> {
+        if !self.settings.resubmit_on_push.value || self.settings.union_merge_files.value.is_empty()
+        {
+            return Ok(None);
+        }
+        let pr = self
+            .scm
+            .pull_request(&self.target.repo, member.pr_number, self.class)
+            .await?;
+        if pr.state != PrState::Open
+            || pr.is_from_fork
+            || pr.base_branch != self.target.target_branch
+            || pr.head_sha != member.sha
+        {
+            return Ok(None);
+        }
+        let message = format!(
+            "CIHub: merge {} into {} (auto-resolve union-merge files)",
+            self.target.target_branch, pr.head_branch
+        );
+        match self
+            .scm
+            .resolve_union_conflict(
+                &self.target.repo,
+                &pr.head_branch,
+                &self.request.base_sha,
+                &member.sha,
+                &self.settings.union_merge_files.value,
+                &message,
+                self.class,
+            )
+            .await
+        {
+            Ok(UnionMergeOutcome::Updated { sha }) => Ok(Some(sha)),
+            Ok(UnionMergeOutcome::AlreadyUpToDate | UnionMergeOutcome::NotUnionResolvable) => {
+                Ok(None)
+            }
+            Err(ScmError::NotFastForward | ScmError::Forbidden(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Opens the draft PR of the test branch, or finds the open one.
     async fn open_draft_pr(&self) -> Result<u64, Step> {
         let request = self.request;
@@ -490,7 +548,7 @@ fn give_up(
         Step::Wait(text) if !last => Ok(text),
         Step::Transient(text) if attempts < ASSEMBLY_ATTEMPTS && !last => Ok(text),
         Step::Passing(text) if elapsed < ASSEMBLY_WAIT && !last => Ok(text),
-        Step::Wait(_) | Step::Transient(_) | Step::Passing(_) => {
+        Step::Wait(_) | Step::Transient(_) | Step::Passing(_) | Step::BranchUpdated { .. } => {
             Err((JobError::RetryExhausted, None, None))
         }
     }
@@ -583,6 +641,23 @@ pub(crate) async fn assemble_run(
                 required_statuses: assembled.required_statuses,
                 required_statuses_source: assembled.required_statuses_source,
             }
+        }
+        Err(Step::BranchUpdated { pr_number, new_sha }) => {
+            info!(
+                pr = pr_number,
+                new_sha, "test_branch.union_conflict_resolved"
+            );
+            let read = refresh_after(
+                &target,
+                &format!("union-{run_id}-{pr_number}"),
+                vec![pr_number],
+            );
+            let mut tx = begin_system(pool).await?;
+            enqueue_job(&mut tx, &read, now, now).await?;
+            tx.commit().await?;
+            return Err(Failure::retry(format!(
+                "auto-resolved union-merge conflict on #{pr_number} ({new_sha}); waiting for resubmission"
+            )));
         }
         Err(step) => assembly_failed(run_id, step, job.attempts, now - started_at)?,
     };
@@ -1079,6 +1154,133 @@ mod tests {
                 Some(23),
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn base_conflict_on_union_merge_file_updates_pr_branch_instead_of_evicting() {
+        let (sim, target, root) = world();
+        let order = "server/src/cissa_server/sql/ORDER";
+        let base = sim
+            .commit(&target.repo, &root, &[(order, Some("0001-init\n"))])
+            .unwrap();
+        sim.push(&target.repo, "main", &base, &bot()).unwrap();
+
+        let pr_sha = sim
+            .commit(
+                &target.repo,
+                &base,
+                &[
+                    (order, Some("0001-init\npr-migration\n")),
+                    (
+                        "server/src/cissa_server/sql/pr-migration.sql",
+                        Some("-- pr"),
+                    ),
+                ],
+            )
+            .unwrap();
+        sim.push(&target.repo, "feat/pr-mig", &pr_sha, &bot())
+            .unwrap();
+        let pr_number = sim
+            .open_pr(&target.repo, "feat/pr-mig", "main", &bot())
+            .unwrap();
+
+        let main_sha = sim
+            .commit(
+                &target.repo,
+                &base,
+                &[
+                    (order, Some("0001-init\nmain-migration\n")),
+                    (
+                        "server/src/cissa_server/sql/main-migration.sql",
+                        Some("-- main"),
+                    ),
+                ],
+            )
+            .unwrap();
+        sim.push(&target.repo, "main", &main_sha, &bot()).unwrap();
+
+        let union_settings = settings(|layer| {
+            layer.resubmit_on_push = Some(Setting::new(true));
+            layer.union_merge_files = Some(Setting::new(vec![order.to_owned()]));
+        });
+        let member = Head {
+            pr_number,
+            sha: pr_sha.clone(),
+        };
+        let outcome = build(
+            &sim,
+            &union_settings,
+            &target,
+            &request(&main_sha, vec![], vec![member]),
+        )
+        .await;
+
+        let new_sha = match outcome {
+            Err(Step::BranchUpdated {
+                pr_number: updated_pr,
+                new_sha,
+            }) => {
+                assert_eq!(updated_pr, pr_number);
+                new_sha
+            }
+            other => panic!("expected Step::BranchUpdated, got {other:?}"),
+        };
+        assert_eq!(
+            sim.branch(&target.repo, "feat/pr-mig"),
+            Some(new_sha.clone())
+        );
+        let merged_order = sim
+            .file(&target.repo, &new_sha, order, JobClass::Speculate)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged_order, "0001-init\nmain-migration\npr-migration\n");
+    }
+
+    #[tokio::test]
+    async fn base_conflict_outside_union_merge_files_evicts_without_updating_pr_branch() {
+        let (sim, target, root) = world();
+        let order = "server/src/cissa_server/sql/ORDER";
+        let union_settings = settings(|layer| {
+            layer.resubmit_on_push = Some(Setting::new(true));
+            layer.union_merge_files = Some(Setting::new(vec![order.to_owned()]));
+        });
+        let code_sha = sim
+            .commit(&target.repo, &root, &[("src/lib.rs", Some("pr code"))])
+            .unwrap();
+        sim.push(&target.repo, "feat/code", &code_sha, &bot())
+            .unwrap();
+        let code_pr = sim
+            .open_pr(&target.repo, "feat/code", "main", &bot())
+            .unwrap();
+        let main_code = sim
+            .commit(&target.repo, &root, &[("src/lib.rs", Some("main code"))])
+            .unwrap();
+        sim.push(&target.repo, "main", &main_code, &bot()).unwrap();
+
+        let code_outcome = build(
+            &sim,
+            &union_settings,
+            &target,
+            &request(
+                &main_code,
+                vec![],
+                vec![Head {
+                    pr_number: code_pr,
+                    sha: code_sha.clone(),
+                }],
+            ),
+        )
+        .await;
+        assert_eq!(
+            code_outcome,
+            Err(Step::GiveUp(
+                JobError::MergeConflict,
+                Some(ConflictCulprit::BaseBranch),
+                Some(code_pr),
+            ))
+        );
+        assert_eq!(sim.branch(&target.repo, "feat/code"), Some(code_sha));
     }
 
     #[tokio::test]

@@ -8200,6 +8200,26 @@ async fn read_target_skips_giving_fact_when_a_merge_starts_during_branch_head(po
             self.inner
                 .merge_into_branch(repo, branch, sha, message, class)
         }
+        fn resolve_union_conflict<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            branch: &'a str,
+            base_sha: &'a str,
+            head_sha: &'a str,
+            union_files: &'a [String],
+            message: &'a str,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, cihub_scm::UnionMergeOutcome> {
+            self.inner.resolve_union_conflict(
+                repo,
+                branch,
+                base_sha,
+                head_sha,
+                union_files,
+                message,
+                class,
+            )
+        }
         fn merge_pr<'a>(
             &'a self,
             repo: &'a RepoRef,

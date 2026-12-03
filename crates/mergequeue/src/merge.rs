@@ -336,7 +336,7 @@ async fn direct_merge_possible(
         Err(Step::Transient(text) | Step::Passing(text)) => {
             return Err(ScmError::Unavailable(text));
         }
-        Err(Step::GiveUp(..) | Step::Wait(_)) => return Ok(false),
+        Err(Step::GiveUp(..) | Step::Wait(_) | Step::BranchUpdated { .. }) => return Ok(false),
     };
 
     Ok(names.iter().all(|name| pr.has_passed(name)))

@@ -5,15 +5,17 @@ use std::collections::HashMap;
 
 use cihub_config::QueueSettings;
 use cihub_domain::{
-    Actor, EventKind, ItemState, JobClass, PrState, Priority, QueueId, SubmittedVia, UserId,
+    Actor, EventKind, ItemState, JobClass, Mergeability, PrState, Priority, QueueId, SubmittedVia,
+    UserId,
 };
 use cihub_platform::Job;
-use cihub_scm::{MAX_PRS_PER_READ, PrSnapshot, Scm};
+use cihub_scm::{MAX_PRS_PER_READ, PrSnapshot, Scm, ScmError, UnionMergeOutcome};
 use cihub_store::{PgPool, begin_system};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgConnection;
 use time::OffsetDateTime;
+use tracing::{info, warn};
 
 use super::{
     Failure, give_back_with_titles, job, observed, read_payload, subject, target_of, window,
@@ -84,7 +86,7 @@ pub(crate) async fn refresh(
     let required = scm
         .required_checks(&target.repo, &target.target_branch, job.class)
         .await?;
-    let prs = scm
+    let mut prs = scm
         .pull_requests(&target.repo, &request.prs, job.class)
         .await?;
     let mut tx = begin_system(pool).await?;
@@ -94,10 +96,23 @@ pub(crate) async fn refresh(
 
     let config = target.config()?;
     let settings = target.settings_in(config.as_ref())?;
+    let mut base_head: Option<String> = None;
     let mut facts = Vec::with_capacity(prs.len());
 
-    for pr in &prs {
+    for pr in &mut prs {
         let submission = submissions.get(&pr.number);
+        if let Some(sub) = submission {
+            try_resolve_not_ready_conflict(
+                scm,
+                &target,
+                &settings,
+                pr,
+                sub,
+                &mut base_head,
+                job.class,
+            )
+            .await?;
+        }
         // The new submission comes before the observation, which cancels the
         // old item: the queue keeps the observation for the new one.
         let resubmitted =
@@ -124,6 +139,73 @@ pub(crate) async fn refresh(
     }
 
     give_back_with_titles(pool, &target, &prs, facts, now).await
+}
+
+async fn try_resolve_not_ready_conflict(
+    scm: &dyn Scm,
+    target: &QueueTarget,
+    settings: &QueueSettings,
+    pr: &mut PrSnapshot,
+    submission: &Submission,
+    base_head: &mut Option<String>,
+    class: JobClass,
+) -> Result<(), Failure> {
+    let eligible = settings.resubmit_on_push.value
+        && !settings.union_merge_files.value.is_empty()
+        && !submission.admitted
+        && pr.state == PrState::Open
+        && !pr.is_draft
+        && !pr.is_from_fork
+        && pr.base_branch == target.target_branch
+        && pr.mergeability == Mergeability::Conflict
+        && pr.head_sha == submission.head_sha;
+    if !eligible {
+        return Ok(());
+    }
+    let Some(base_sha) = cached_base_head(scm, target, base_head, class).await? else {
+        return Ok(());
+    };
+    let message = format!(
+        "CIHub: merge {} into {} (auto-resolve union-merge files)",
+        target.target_branch, pr.head_branch
+    );
+    let outcome = scm
+        .resolve_union_conflict(
+            &target.repo,
+            &pr.head_branch,
+            &base_sha,
+            &pr.head_sha,
+            &settings.union_merge_files.value,
+            &message,
+            class,
+        )
+        .await;
+    match outcome {
+        Ok(UnionMergeOutcome::Updated { sha }) => {
+            info!(pr = pr.number, new_sha = sha, "pr.union_conflict_resolved");
+            *pr = scm.pull_request(&target.repo, pr.number, class).await?;
+        }
+        Ok(UnionMergeOutcome::AlreadyUpToDate | UnionMergeOutcome::NotUnionResolvable) => {}
+        Err(ScmError::NotFastForward | ScmError::Forbidden(_)) => {
+            warn!(pr = pr.number, "pr.union_conflict_not_updated");
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
+async fn cached_base_head(
+    scm: &dyn Scm,
+    target: &QueueTarget,
+    cache: &mut Option<String>,
+    class: JobClass,
+) -> Result<Option<String>, Failure> {
+    if cache.is_none() {
+        *cache = scm
+            .branch_head(&target.repo, &target.target_branch, class)
+            .await?;
+    }
+    Ok(cache.clone())
 }
 
 /// The live item of a PR, as `refresh_prs` needs it.

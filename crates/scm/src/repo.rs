@@ -166,6 +166,21 @@ pub trait RepoCalls: Send + Sync {
         class: JobClass,
     ) -> ScmFuture<'a, MergeIntoRef>;
 
+    /// Resolves a base-branch merge conflict onto `branch` (expected at
+    /// `head_sha`) when every overlapping changed path belongs to
+    /// `union_files`, advancing `branch` by fast-forward only.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_union_conflict<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        branch: &'a str,
+        base_sha: &'a str,
+        head_sha: &'a str,
+        union_files: &'a [String],
+        message: &'a str,
+        class: JobClass,
+    ) -> ScmFuture<'a, UnionMergeOutcome>;
+
     /// Merges the PR if its head is still the expected one, and returns the
     /// commit that lands on the base. A PR already merged returns its commit.
     fn merge_pr<'a>(
@@ -414,6 +429,49 @@ pub enum MergeIntoRef {
     Conflict,
 }
 
+/// The result of resolving a base-branch merge conflict on union-mergeable
+/// files onto a PR branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnionMergeOutcome {
+    /// The PR branch moved to this new two-parent merge commit.
+    Updated {
+        /// The new merge commit at the head of the PR branch.
+        sha: String,
+    },
+    /// The PR branch already contains the target base commit: nothing changed.
+    AlreadyUpToDate,
+    /// At least one conflicting path is outside `union_files` or cannot be
+    /// merged safely without a full local merge.
+    NotUnionResolvable,
+}
+
+/// Line-wise union merge for append-only manifest files (for example
+/// migration order files): preserves every line of `ours` (target branch) in
+/// order, then appends each line added by `theirs` relative to `base` that is
+/// not already in `ours`, without duplicates.
+pub fn union_merge_text(base: &str, ours: &str, theirs: &str) -> String {
+    let base_lines: BTreeSet<&str> = base.lines().collect();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut out: Vec<&str> = Vec::new();
+    for line in ours.lines() {
+        seen.insert(line);
+        out.push(line);
+    }
+    for line in theirs.lines() {
+        if !base_lines.contains(line) && seen.insert(line) {
+            out.push(line);
+        }
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    let mut text = out.join("\n");
+    if ours.ends_with('\n') || theirs.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
 /// A point of the configuration of the SCM that the queue needs, and that a
 /// repository misses (`specs/GITHUB.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -441,5 +499,29 @@ impl SetupFinding {
             Self::TestBranchesNotExcluded => "test_branches_not_excluded",
             Self::UpToDateRequired => "up_to_date_required",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::union_merge_text;
+
+    #[test]
+    fn union_merge_appends_only_theirs_additions_in_order() {
+        let base = "0001-init\n0002-users\n";
+        let ours = "0001-init\n0002-users\nmain-migration\n";
+        let theirs = "0001-init\n0002-users\npr-first\npr-second\n";
+        assert_eq!(
+            union_merge_text(base, ours, theirs),
+            "0001-init\n0002-users\nmain-migration\npr-first\npr-second\n"
+        );
+    }
+
+    #[test]
+    fn union_merge_deduplicates_and_keeps_target_deletions() {
+        let base = "a\nb\n";
+        let ours = "a\nshared\n";
+        let theirs = "a\nb\nshared\npr-only\n";
+        assert_eq!(union_merge_text(base, ours, theirs), "a\nshared\npr-only\n");
     }
 }

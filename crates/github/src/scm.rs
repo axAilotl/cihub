@@ -6,7 +6,7 @@ use cihub_scm::{
     AppCalls, BranchMove, ConnectionRef, DraftPr, MergeIntoRef, PersonCalls, PrMerge, PrSnapshot,
     RecentDelivery, RepoCalls, RepoRef, RequiredChecks, ScmAccount, ScmAccountProfile, ScmFuture,
     ScmInstallation, ScmMember, ScmPersonReach, ScmPersonToken, ScmRepo, ScmUser, SetupFinding,
-    SignInCode, SignInRequest, SignedIn, StatusUpdate,
+    SignInCode, SignInRequest, SignedIn, StatusUpdate, UnionMergeOutcome,
 };
 use secrecy::SecretString;
 use time::OffsetDateTime;
@@ -146,6 +146,28 @@ impl RepoCalls for GithubApp {
     ) -> ScmFuture<'a, MergeIntoRef> {
         Box::pin(git::merge_into_branch(
             self, repo, branch, sha, message, class,
+        ))
+    }
+
+    fn resolve_union_conflict<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        branch: &'a str,
+        base_sha: &'a str,
+        head_sha: &'a str,
+        union_files: &'a [String],
+        message: &'a str,
+        class: JobClass,
+    ) -> ScmFuture<'a, UnionMergeOutcome> {
+        Box::pin(git::resolve_union_conflict(
+            self,
+            repo,
+            branch,
+            base_sha,
+            head_sha,
+            union_files,
+            message,
+            class,
         ))
     }
 

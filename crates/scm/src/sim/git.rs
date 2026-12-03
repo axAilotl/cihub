@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Ctx, Repo, Sim};
-use crate::{RepoRef, ScmError, ScmUser};
+use crate::{RepoRef, ScmError, ScmUser, union_merge_text};
 
 /// The files of a commit: their content by path.
 pub(super) type Tree = BTreeMap<String, String>;
@@ -118,6 +118,17 @@ impl Repo {
     /// The tree of a three-way merge of `theirs` into `ours`, or `None` when
     /// a file changes on both sides.
     pub(super) fn merged_tree(&self, ours: &str, theirs: &str) -> Result<Option<Tree>, ScmError> {
+        self.merged_tree_with_union(ours, theirs, &[])
+    }
+
+    /// Three-way merge of `theirs` into `ours`, applying [`union_merge_text`]
+    /// on overlapping modified files listed in `union_files`.
+    pub(super) fn merged_tree_with_union(
+        &self,
+        ours: &str,
+        theirs: &str,
+        union_files: &[String],
+    ) -> Result<Option<Tree>, ScmError> {
         let empty = Tree::new();
         let base = match self.merge_base(ours, theirs) {
             Some(base) => self.tree(&base)?,
@@ -132,16 +143,26 @@ impl Repo {
         let mut merged = Tree::new();
         for path in paths {
             let (o, a, b) = (base.get(path), ours.get(path), theirs.get(path));
-            let content = if a == b || b == o {
-                a
-            } else if a == o {
-                b
-            } else {
+            if a == b || b == o {
+                if let Some(content) = a {
+                    merged.insert(path.clone(), content.clone());
+                }
+                continue;
+            }
+            if a == o {
+                if let Some(content) = b {
+                    merged.insert(path.clone(), content.clone());
+                }
+                continue;
+            }
+            let (Some(a_text), Some(b_text)) = (a, b) else {
                 return Ok(None);
             };
-            if let Some(content) = content {
-                merged.insert(path.clone(), content.clone());
+            if !union_files.iter().any(|allowed| allowed == path) {
+                return Ok(None);
             }
+            let base_text = o.map_or("", String::as_str);
+            merged.insert(path.clone(), union_merge_text(base_text, a_text, b_text));
         }
 
         Ok(Some(merged))
