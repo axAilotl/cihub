@@ -10,7 +10,7 @@ use cihub_domain::{
     Mergeability, PrState, RunId,
 };
 use cihub_mq_core::Merge;
-use cihub_platform::{Job, MAX_ATTEMPTS, error_chain};
+use cihub_platform::{Job, MAX_ATTEMPTS, enqueue_job, error_chain};
 use cihub_scm::{PrMerge, PrSnapshot, Scm, ScmError, UnionMergeOutcome};
 use cihub_store::{PgPool, begin_system};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,17 @@ const _: () = assert!(MERGE_ATTEMPTS < MAX_ATTEMPTS);
 /// A merge waits for the end of a rate limit at most this long.
 const MERGE_RATE_LIMIT_WAIT: Duration = Duration::minutes(15);
 
+/// Maximum time a ready-to-merge PR waits for a recently triggered
+/// `@codex review` or `@codex security review` to post its receipt before
+/// proceeding anyway (fail-open if Codex is slow or unavailable).
+const CODEX_REVIEW_WAIT_WINDOW: Duration = Duration::minutes(5);
+
+/// Poll cadence while waiting for a pending Codex review receipt.
+const CODEX_REVIEW_POLL_INTERVAL: Duration = Duration::seconds(20);
+
+/// Hard cap on Codex wait reschedules per merge job.
+const CODEX_REVIEW_MAX_ROUNDS: u8 = 16;
+
 /// The merge of one item, as the plan describes it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct MergePr {
@@ -48,6 +59,10 @@ struct MergePr {
     /// The head of the target on which the merge must land; `None` for a
     /// direct merge.
     pub expected_head: Option<String>,
+    /// Number of times this merge job has yielded to wait for a pending
+    /// Codex review receipt.
+    #[serde(default)]
+    pub codex_wait_round: u8,
 }
 
 /// The merge of `merge`, one job per item and run that proved it.
@@ -60,6 +75,7 @@ pub(crate) fn merge_job(target: &QueueTarget, merge: &Merge) -> Job {
         head_sha: merge.head_sha.clone(),
         tested_sha: merge.tested_sha.clone(),
         expected_head: merge.expected_head.clone(),
+        codex_wait_round: 0,
     };
     let subject = run_id.map_or_else(|| "direct".to_owned(), |run_id| run_id.to_string());
     let key = format!("{MERGE_PR}:{}-{subject}:1", merge.item_id);
@@ -149,6 +165,36 @@ pub(crate) async fn merge_pr(
         return Ok(());
     };
 
+    if check_review_threads
+        && request.codex_wait_round < CODEX_REVIEW_MAX_ROUNDS
+        && let Some(wait_until) =
+            codex_wait_deadline(scm, &target, request.pr_number, job.class, now).await
+    {
+        let next_round = request.codex_wait_round + 1;
+        let next_request = MergePr {
+            codex_wait_round: next_round,
+            ..request.clone()
+        };
+        let subject = request
+            .run_id
+            .map_or_else(|| "direct".to_owned(), |run_id| run_id.to_string());
+        let key = format!(
+            "{MERGE_PR}:{}-{subject}:codex-wait-{next_round}",
+            request.item_id
+        );
+        let retry_job = crate::jobs::job(&target, key, MERGE_PR, JobClass::Merge, json!(next_request));
+        let mut tx = begin_system(pool).await?;
+        enqueue_job(&mut tx, &retry_job, wait_until, now).await?;
+        tx.commit().await?;
+        info!(
+            pr = request.pr_number,
+            round = next_round,
+            run_after = %wait_until,
+            "merge.waiting_for_codex_review"
+        );
+        return Ok(());
+    }
+
     let settings = settings.of_profile(item.profile.as_deref());
     let landed = land(
         scm,
@@ -204,6 +250,39 @@ pub(crate) async fn merge_pr(
     log_merge_failure(&fact, scm_error.as_deref());
 
     give_back_facts(pool, &target, vec![(Actor::Bot, fact)], now).await
+}
+
+/// If the PR has a recent unfulfilled Codex review trigger within
+/// [`CODEX_REVIEW_WAIT_WINDOW`], returns the next poll time; fails open on SCM
+/// errors so a Codex or query glitch never blocks merges.
+async fn codex_wait_deadline(
+    scm: &dyn Scm,
+    target: &QueueTarget,
+    pr_number: u64,
+    class: JobClass,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    match scm.pending_codex_trigger(&target.repo, pr_number, class).await {
+        Ok(Some(triggered_at)) => next_codex_poll(triggered_at, now),
+        Ok(None) => None,
+        Err(err) => {
+            warn!(
+                pr = pr_number,
+                error = %err,
+                "merge.codex_wait_check_failed"
+            );
+            None
+        }
+    }
+}
+
+fn next_codex_poll(triggered_at: OffsetDateTime, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let deadline = triggered_at + CODEX_REVIEW_WAIT_WINDOW;
+    if now < deadline {
+        Some((now + CODEX_REVIEW_POLL_INTERVAL).min(deadline))
+    } else {
+        None
+    }
 }
 
 /// What the merge of a PR did.
@@ -449,6 +528,7 @@ mod tests {
             head_sha: "head".into(),
             tested_sha: "test".into(),
             expected_head: Some("target".into()),
+            codex_wait_round: 0,
         };
         let now = OffsetDateTime::UNIX_EPOCH;
         let error = |err, attempts| match after_error(&request, &err, attempts, now) {
@@ -520,6 +600,23 @@ mod tests {
         assert_eq!(
             merge_job(&target, &direct).idempotency_key,
             format!("merge_pr:{}-direct:1", direct.item_id)
+        );
+    }
+
+    #[test]
+    fn codex_poll_caps_at_wait_window() {
+        let triggered = OffsetDateTime::UNIX_EPOCH;
+        assert_eq!(
+            next_codex_poll(triggered, triggered + Duration::seconds(30)),
+            Some(triggered + Duration::seconds(50))
+        );
+        assert_eq!(
+            next_codex_poll(triggered, triggered + Duration::seconds(290)),
+            Some(triggered + CODEX_REVIEW_WAIT_WINDOW)
+        );
+        assert_eq!(
+            next_codex_poll(triggered, triggered + CODEX_REVIEW_WAIT_WINDOW),
+            None
         );
     }
 }

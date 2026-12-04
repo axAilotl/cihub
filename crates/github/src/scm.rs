@@ -107,6 +107,15 @@ impl RepoCalls for GithubApp {
         Box::pin(pulls::unresolved_threads(self, repo, number, class))
     }
 
+    fn pending_codex_trigger<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        number: u64,
+        class: JobClass,
+    ) -> ScmFuture<'a, Option<OffsetDateTime>> {
+        Box::pin(pulls::pending_codex_trigger(self, repo, number, class))
+    }
+
     fn set_branch<'a>(
         &'a self,
         repo: &'a RepoRef,

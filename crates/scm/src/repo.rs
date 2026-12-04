@@ -128,6 +128,18 @@ pub trait RepoCalls: Send + Sync {
         class: JobClass,
     ) -> ScmFuture<'a, Vec<String>>;
 
+    /// If PR `number` has a `@codex review` or `@codex security review` trigger
+    /// comment whose receipt has not yet been posted, returns the timestamp of
+    /// the latest unfulfilled trigger; otherwise `None`.
+    fn pending_codex_trigger<'a>(
+        &'a self,
+        _repo: &'a RepoRef,
+        _number: u64,
+        _class: JobClass,
+    ) -> ScmFuture<'a, Option<OffsetDateTime>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Creates the branch `branch` at `sha`, or moves it there as `how`
     /// says; `NotFastForward` when a move that is not forced does not go
     /// forward.

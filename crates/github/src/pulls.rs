@@ -44,6 +44,18 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }";
 
+/// The GraphQL query of recent PR comments and reviews used to detect an
+/// in-flight Codex review triggered by `@codex review` or `@codex security review`.
+const CODEX_ACTIVITY_QUERY: &str = "
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      comments(last: 30) { nodes { author { login } createdAt body } }
+      reviews(last: 15) { nodes { author { login } createdAt body } }
+    }
+  }
+}";
+
 /// GitHub lists 3 000 files of a PR at most, 100 per page.
 const FILE_PAGES: usize = 30;
 
@@ -108,7 +120,7 @@ struct Review {
 }
 
 /// An actor, by its login.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Login {
     login: String,
 }
@@ -419,6 +431,121 @@ pub(crate) async fn unresolved_threads(
         .collect())
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrActivity {
+    author: Option<Login>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    body: String,
+}
+
+fn is_codex_bot(author: Option<&Login>) -> bool {
+    matches!(
+        author.map(|a| a.login.as_str()),
+        Some("chatgpt-codex-connector" | "chatgpt-codex-connector[bot]")
+    )
+}
+
+fn is_codex_summary_comment(body: &str) -> bool {
+    body.contains("<!-- codex-pull-request-review-summary -->")
+}
+
+fn is_security_review_body(body: &str) -> bool {
+    body.contains("Codex Security Review")
+}
+
+fn is_code_review_comment_receipt(body: &str) -> bool {
+    if is_codex_summary_comment(body) || is_security_review_body(body) {
+        return false;
+    }
+    body.contains("<!-- codex-review-receipt:v1 -->")
+        || body.contains("Codex Review")
+        || body.to_ascii_lowercase().contains("usage limit")
+}
+
+fn pending_codex_trigger_at(
+    comments: &[PrActivity],
+    reviews: &[PrActivity],
+) -> Option<OffsetDateTime> {
+    let latest_code_trigger = comments
+        .iter()
+        .filter(|c| c.body.trim().eq_ignore_ascii_case("@codex review"))
+        .map(|c| c.created_at)
+        .max();
+    let latest_security_trigger = comments
+        .iter()
+        .filter(|c| c.body.trim().eq_ignore_ascii_case("@codex security review"))
+        .map(|c| c.created_at)
+        .max();
+
+    let code_pending = latest_code_trigger.filter(|&triggered_at| {
+        let comment_done = comments.iter().any(|c| {
+            is_codex_bot(c.author.as_ref())
+                && c.created_at >= triggered_at
+                && is_code_review_comment_receipt(&c.body)
+        });
+        let review_done = reviews.iter().any(|r| {
+            is_codex_bot(r.author.as_ref())
+                && r.created_at >= triggered_at
+                && !is_security_review_body(&r.body)
+        });
+        !(comment_done || review_done)
+    });
+
+    let security_pending = latest_security_trigger.filter(|&triggered_at| {
+        let comment_done = comments.iter().any(|c| {
+            is_codex_bot(c.author.as_ref())
+                && c.created_at >= triggered_at
+                && !is_codex_summary_comment(&c.body)
+                && (is_security_review_body(&c.body)
+                    || c.body.to_ascii_lowercase().contains("usage limit"))
+        });
+        let review_done = reviews.iter().any(|r| {
+            is_codex_bot(r.author.as_ref())
+                && r.created_at >= triggered_at
+                && is_security_review_body(&r.body)
+        });
+        !(comment_done || review_done)
+    });
+
+    match (code_pending, security_pending) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// If PR `number` has a `@codex review` or `@codex security review` trigger
+/// comment whose receipt has not yet been posted, returns the timestamp of the
+/// latest unfulfilled trigger.
+pub(crate) async fn pending_codex_trigger(
+    app: &GithubApp,
+    repo: &RepoRef,
+    number: u64,
+    class: JobClass,
+) -> Result<Option<OffsetDateTime>, ScmError> {
+    #[derive(Deserialize)]
+    struct CodexPrActivity {
+        comments: Nodes<PrActivity>,
+        reviews: Nodes<PrActivity>,
+    }
+
+    let variables = json!({ "owner": repo.owner, "name": repo.name, "number": number });
+    let data = app
+        .query(&repo.connection, class, CODEX_ACTIVITY_QUERY, variables)
+        .await?;
+    let pr = data
+        .pointer("/repository/pullRequest")
+        .filter(|pr| !pr.is_null())
+        .ok_or_else(|| ScmError::NotFound(format!("PR {number}")))?;
+    let activity: CodexPrActivity = decode(pr)?;
+    let comments: Vec<PrActivity> = activity.comments.nodes.into_iter().flatten().collect();
+    let reviews: Vec<PrActivity> = activity.reviews.nodes.into_iter().flatten().collect();
+    Ok(pending_codex_trigger_at(&comments, &reviews))
+}
+
 /// Merges the PR with its method and gives the commit that lands on the
 /// base.
 pub(crate) async fn merge_pr(
@@ -671,5 +798,76 @@ mod tests {
                 "{mergeable} {status}"
             );
         }
+    }
+
+    #[test]
+    fn codex_trigger_waits_until_matching_receipt_arrives() {
+        let t0 = OffsetDateTime::UNIX_EPOCH;
+        let act = |author: &str, secs: i64, body: &str| PrActivity {
+            author: Some(Login {
+                login: author.into(),
+            }),
+            created_at: t0 + time::Duration::seconds(secs),
+            body: body.into(),
+        };
+
+        // No triggers -> no wait.
+        assert_eq!(pending_codex_trigger_at(&[], &[]), None);
+
+        // Pending @codex review with only the initial summary comment -> wait.
+        let comments = vec![
+            act("axAilotl", 10, "@codex review"),
+            act(
+                "chatgpt-codex-connector",
+                20,
+                "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {} -->",
+            ),
+        ];
+        assert_eq!(
+            pending_codex_trigger_at(&comments, &[]),
+            Some(t0 + time::Duration::seconds(10))
+        );
+
+        // Code review comment receipt clears @codex review.
+        let mut with_code_receipt = comments.clone();
+        with_code_receipt.push(act(
+            "chatgpt-codex-connector",
+            90,
+            "<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues.",
+        ));
+        assert_eq!(pending_codex_trigger_at(&with_code_receipt, &[]), None);
+
+        // PR review from Codex also clears @codex review.
+        let reviews = vec![act(
+            "chatgpt-codex-connector",
+            120,
+            "<!-- codex-review-receipt:v1 -->\n\n",
+        )];
+        assert_eq!(pending_codex_trigger_at(&comments, &reviews), None);
+
+        // Security review receipt alone does NOT clear @codex review, and
+        // @codex security review stays pending until a security receipt arrives.
+        let both_triggers = vec![
+            act("axAilotl", 10, "@codex review"),
+            act("axAilotl", 11, "@codex security review"),
+        ];
+        assert_eq!(
+            pending_codex_trigger_at(&both_triggers, &reviews),
+            Some(t0 + time::Duration::seconds(11))
+        );
+
+        let mut sec_only = both_triggers.clone();
+        sec_only.push(act(
+            "chatgpt-codex-connector",
+            130,
+            "<!-- codex-review-receipt:v1 -->\n\n### 🛡️ Codex Security Review",
+        ));
+        // Code review still pending; security done.
+        assert_eq!(
+            pending_codex_trigger_at(&sec_only, &[]),
+            Some(t0 + time::Duration::seconds(10))
+        );
+        // Both done once PR review is present.
+        assert_eq!(pending_codex_trigger_at(&sec_only, &reviews), None);
     }
 }
