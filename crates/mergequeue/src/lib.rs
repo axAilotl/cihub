@@ -40,7 +40,7 @@ pub use scheduler::{
     wake_uncovered,
 };
 
-use crate::assembly::{ASSEMBLE_TEST_BRANCH, CLEANUP_TEST_BRANCH};
+use crate::assembly::{ASSEMBLE_TEST_BRANCH, CANCEL_TEST_BRANCH_RUNS, CLEANUP_TEST_BRANCH};
 use crate::command::PR_COMMAND;
 use crate::conditions_status::{OBSERVE_OPEN_PRS, OBSERVE_PR, PUBLISH_CONDITIONS};
 use crate::config::{LOAD_CONFIG, READ_SETUP};
@@ -162,6 +162,12 @@ pub fn module(
             register!(executors, scm, REFRESH_PRS, jobs::refresh);
             register!(executors, scm, SUBMIT_PR, jobs::submit_pr);
             register!(executors, scm, ASSEMBLE_TEST_BRANCH, assembly::assemble_run);
+            register!(
+                executors,
+                scm,
+                CANCEL_TEST_BRANCH_RUNS,
+                assembly::cancel_run_workflows
+            );
             register!(executors, scm, CLEANUP_TEST_BRANCH, assembly::cleanup_run);
             register!(executors, scm, MERGE_PR, merge::merge_pr);
             register!(executors, scm, REFRESH_CHECKS, repair::read_checks);
