@@ -1676,3 +1676,34 @@ fn fail_fast_on_any_check_failure_evicts_before_rollup_finishes() {
     assert_eq!(w.ended().get(&1), Some(&ItemState::Failed));
     assert_replays(&w);
 }
+
+#[test]
+fn fail_fast_on_any_check_failure_evicts_on_status_error() {
+    let mut settings = world().settings;
+    settings.fail_fast_on_any_check_failure.value = true;
+    settings.failure_budget_retries.value = 0;
+
+    let mut w = World::new(settings);
+    w.submit(1, Priority::MEDIUM);
+    let run = w.run(1).unwrap();
+    w.assemble(run);
+    let sha = format!("test-{run}");
+
+    w.fact(
+        Actor::System,
+        EventKind::CheckObserved {
+            test_sha: sha,
+            check: CheckReport {
+                name: "External status".into(),
+                kind: CheckKind::Status,
+                status: CheckStatus::Completed,
+                conclusion: Some(CheckConclusion::Error),
+                details_url: None,
+                started_at: None,
+                completed_at: None,
+            },
+        },
+    );
+    assert_eq!(w.ended().get(&1), Some(&ItemState::Failed));
+    assert_replays(&w);
+}

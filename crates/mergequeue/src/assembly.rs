@@ -31,6 +31,7 @@ use crate::jobs::{
 use crate::target::QueueTarget;
 
 pub(crate) const ASSEMBLE_TEST_BRANCH: &str = "assemble_test_branch";
+pub(crate) const CANCEL_TEST_BRANCH_RUNS: &str = "cancel_test_branch_runs";
 pub(crate) const CLEANUP_TEST_BRANCH: &str = "cleanup_test_branch";
 
 /// After this many attempts, an assembly that the SCM still refuses as not
@@ -72,6 +73,21 @@ pub(crate) fn assemble(target: &QueueTarget, branch: &TestBranch) -> Job {
         ASSEMBLE_TEST_BRANCH,
         JobClass::Speculate,
         json!(request),
+    )
+}
+
+/// Immediate cancellation of active CI workflow runs on `run_id`'s test branch
+/// once the run ends without succeeding. Scheduled at `now` with `JobClass::Merge`
+/// so cancellation never waits behind `keep_test_branches_minutes`, `Speculate`,
+/// or `Repair` jobs.
+pub(crate) fn cancel_runs(target: &QueueTarget, run_id: RunId) -> Job {
+    let key = format!("{CANCEL_TEST_BRANCH_RUNS}:{run_id}:1");
+    job(
+        target,
+        key,
+        CANCEL_TEST_BRANCH_RUNS,
+        JobClass::Merge,
+        json!(CleanupTestBranch { run_id }),
     )
 }
 
@@ -719,10 +735,63 @@ pub(crate) async fn assemble_run(
     give_back_facts(pool, &target, vec![(Actor::System, fact)], now).await
 }
 
+fn should_cancel_branch_runs(status: RunStatus, test_sha: Option<&str>) -> bool {
+    match status {
+        RunStatus::Interrupted | RunStatus::Cancelled | RunStatus::TimedOut => true,
+        RunStatus::Failed => test_sha.is_some(),
+        RunStatus::Succeeded | RunStatus::Assembling | RunStatus::InProgress => false,
+    }
+}
+
 /// Cancels any active CI runs on an interrupted, cancelled, failed or timed-out
-/// test branch (best-effort), closes the draft PR and deletes the branches of
-/// the run once it ended. Each step is a success when its state is already
-/// reached.
+/// test branch (best-effort). Runs immediately at `now` with `JobClass::Merge`
+/// so failed or interrupted queue runs stop burning CI runners right away even
+/// when `keep_test_branches_minutes > 0`.
+pub(crate) async fn cancel_run_workflows(
+    pool: &PgPool,
+    scm: &dyn Scm,
+    job: &Job,
+    _now: OffsetDateTime,
+) -> Result<(), Failure> {
+    let request: CleanupTestBranch = read_payload(job)?;
+    let target = target_of(pool, job).await?;
+    let mut tx = begin_system(pool).await?;
+    let run: Option<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT test_branch, status::text, test_sha FROM test_runs WHERE id = $1")
+            .bind(request.run_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    tx.commit().await?;
+
+    let Some((test_branch, status, test_sha)) = run else {
+        return Ok(());
+    };
+
+    let status = status
+        .parse::<RunStatus>()
+        .map_err(|err| Failure::Never(MergeQueueError::Parse(Box::new(err))))?;
+
+    if !status.is_terminal() || !should_cancel_branch_runs(status, test_sha.as_deref()) {
+        return Ok(());
+    }
+
+    if run_of_test_branch(&test_branch) == Some(request.run_id)
+        && let Err(err) = scm
+            .cancel_branch_runs(&target.repo, &test_branch, job.class)
+            .await
+    {
+        warn!(
+            error = &err as &dyn std::error::Error,
+            test_branch, "ci_runs.not_cancelled"
+        );
+    }
+
+    Ok(())
+}
+
+/// Closes the draft PR and deletes the branches of the run once it ended.
+/// Each step is a success when its state is already reached.
 pub(crate) async fn cleanup_run(
     pool: &PgPool,
     scm: &dyn Scm,
@@ -732,8 +801,8 @@ pub(crate) async fn cleanup_run(
     let request: CleanupTestBranch = read_payload(job)?;
     let target = target_of(pool, job).await?;
     let mut tx = begin_system(pool).await?;
-    let run: Option<(String, Option<i64>, String, Option<String>)> = sqlx::query_as(
-        "SELECT test_branch, draft_pr_number, status::text, test_sha FROM test_runs WHERE id = $1",
+    let run: Option<(String, Option<i64>, String)> = sqlx::query_as(
+        "SELECT test_branch, draft_pr_number, status::text FROM test_runs WHERE id = $1",
     )
     .bind(request.run_id.to_string())
     .fetch_optional(&mut *tx)
@@ -741,7 +810,7 @@ pub(crate) async fn cleanup_run(
 
     tx.commit().await?;
 
-    let Some((test_branch, draft_pr_number, status, test_sha)) = run else {
+    let Some((test_branch, draft_pr_number, status)) = run else {
         return Ok(());
     };
 
@@ -755,20 +824,6 @@ pub(crate) async fn cleanup_run(
     }
 
     let repo = &target.repo;
-    let should_cancel = match status {
-        RunStatus::Interrupted | RunStatus::Cancelled | RunStatus::TimedOut => true,
-        RunStatus::Failed => test_sha.is_some(),
-        RunStatus::Succeeded | RunStatus::Assembling | RunStatus::InProgress => false,
-    };
-    if should_cancel
-        && run_of_test_branch(&test_branch) == Some(request.run_id)
-        && let Err(err) = scm.cancel_branch_runs(repo, &test_branch, job.class).await
-    {
-        warn!(
-            error = &err as &dyn std::error::Error,
-            test_branch, "ci_runs.not_cancelled"
-        );
-    }
 
     if let Some(number) = draft_pr_number.and_then(|n| u64::try_from(n).ok()) {
         scm.close_pr(repo, number, job.class).await?;
@@ -868,6 +923,13 @@ mod tests {
 
         let request: AssembleTestBranch = serde_json::from_value(assemble.payload).unwrap();
         assert_eq!(request.members[0].pr_number, 12);
+
+        let cancel = cancel_runs(&target(), run_id);
+        assert_eq!(
+            cancel.idempotency_key,
+            format!("cancel_test_branch_runs:{run_id}:1")
+        );
+        assert_eq!(cancel.class, JobClass::Merge);
 
         let cleanup = cleanup(&target(), run_id);
         assert_eq!(

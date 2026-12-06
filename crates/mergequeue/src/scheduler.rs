@@ -28,7 +28,7 @@ use time::{Duration, OffsetDateTime};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, info_span, warn};
 
-use crate::assembly::{assemble, cleanup};
+use crate::assembly::{assemble, cancel_runs, cleanup};
 use crate::command::{ItemCommand, Merge, PR_COMMAND, PrCommand, PrCommandRequest, parse_command};
 use crate::conditions_status::{observe_jobs, observed_prs};
 use crate::config::{load_config, request_queue_setups};
@@ -279,13 +279,19 @@ impl Reconciler {
             }
         }
 
+        for (run_id, status) in converge.ended {
+            if *status != RunStatus::Succeeded {
+                jobs.push(cancel_runs(target, *run_id));
+            }
+        }
+
         let keep = Duration::minutes(i64::from(
             converge.settings.keep_test_branches_minutes.value,
         ));
         let cleanups = converge
             .ended
             .iter()
-            .map(|run_id| (cleanup(target, *run_id), now + keep));
+            .map(|(run_id, _)| (cleanup(target, *run_id), now + keep));
         let mut requested = 0;
 
         for (job, run_after) in jobs.iter().map(|job| (job.clone(), now)).chain(cleanups) {
@@ -304,12 +310,12 @@ struct Converge<'a> {
     settings: &'a QueueSettings,
     log: &'a QueueLog,
     desired: &'a cihub_mq_core::Desired,
-    /// The runs that the decisions ended.
-    ended: &'a [RunId],
+    /// The runs that the decisions ended, with their terminal status.
+    ended: &'a [(RunId, RunStatus)],
 }
 
-/// The runs that `decisions` end.
-fn ended_runs(decisions: &[Event]) -> Vec<RunId> {
+/// The runs that `decisions` end, with their terminal status.
+fn ended_runs(decisions: &[Event]) -> Vec<(RunId, RunStatus)> {
     decisions
         .iter()
         .filter_map(|event| match &event.kind {
@@ -318,7 +324,7 @@ fn ended_runs(decisions: &[Event]) -> Vec<RunId> {
                 from: Some(_),
                 to,
                 ..
-            } if to.is_terminal() => Some(*run_id),
+            } if to.is_terminal() => Some((*run_id, *to)),
             _ => None,
         })
         .collect()

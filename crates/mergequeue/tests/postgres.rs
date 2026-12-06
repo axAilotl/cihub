@@ -8839,3 +8839,73 @@ async fn one_authenticated_base_replay_pauses_the_queue(pool: PgPool) {
     tx.commit().await.unwrap();
     q.stop().await;
 }
+
+#[sqlx::test(migrator = "cihub_store::MIGRATOR")]
+async fn cancel_runs_immediately_even_when_keep_test_branches_is_set(pool: PgPool) {
+    let mut q = SimQueue::new(pool.clone()).await;
+    let sim = q.sim.clone();
+    let config = format!(
+        "version: 1\nqueues:\n  - branch: main\n    required_statuses: [{REQUIRED}]\n    \
+         direct_merge_mode: off\n    keep_test_branches_minutes: 30\n    \
+         failure_budget:\n      retries: 0\n"
+    );
+    let main = target_repo(&sim, &[("a.txt", "a"), (".cihub.yaml", &config)]);
+
+    q.deliver().await;
+    q.settle().await;
+
+    let (pr1, head1) = open_pr_with(&sim, &main, 1, &[("f1.txt", Some("1"))]);
+    sim.report_check(&repo(), &head1, check(REQUIRED, true))
+        .unwrap();
+    sim.comment(&repo(), pr1, &alice(), "/cihub merge").unwrap();
+    q.deliver().await;
+    q.settle().await;
+
+    let (run1_id, sha1, _) = q.runs_in_progress().await.remove(0);
+    let mut tx = begin_system(&pool).await.unwrap();
+    let branch1: String = sqlx::query_scalar("SELECT test_branch FROM test_runs WHERE id = $1")
+        .bind(run1_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    drop(tx);
+
+    sim.report_check(&repo(), &sha1, check(REQUIRED, false))
+        .unwrap();
+    q.deliver().await;
+
+    // Wait for immediate cancellation (do not call q.settle(), which waits for
+    // future-scheduled cleanup_test_branch jobs at now + 30m).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let mut tx = begin_system(&pool).await.unwrap();
+        let cancelled_done: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM jobs
+             WHERE type = 'cancel_test_branch_runs' AND state = 'done')",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        drop(tx);
+        if cancelled_done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cancel_test_branch_runs did not complete in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // Even while the test branch is retained for 30 minutes, its active CI runs
+    // must be cancelled immediately at `now`.
+    assert!(
+        sim.branch(&repo(), &branch1).is_some(),
+        "test branch should still be kept during keep_test_branches_minutes"
+    );
+    assert!(
+        sim.cancelled_branches(&repo()).contains(&branch1),
+        "CI runs on a failed test branch must be cancelled immediately without waiting for keep_test_branches_minutes"
+    );
+    q.stop().await;
+}

@@ -40,7 +40,12 @@ pub(in crate::plan) fn run_conclusion(
                             !c.is_passing()
                         } else {
                             fail_fast
-                                && matches!(c, CheckConclusion::Failure | CheckConclusion::TimedOut)
+                                && matches!(
+                                    c,
+                                    CheckConclusion::Failure
+                                        | CheckConclusion::TimedOut
+                                        | CheckConclusion::Error
+                                )
                         }
                     })
                 })
