@@ -40,7 +40,7 @@ ASSUME /\ Fault \in FaultNames
 \* fails `mise run lint` until the model is read against it again.
 \* pin crates/mq-core/src/snapshot.rs fn expected_head 30acd4580ccc
 \* pin crates/mq-core/src/apply.rs region merge-failed-target-moved ccab93e1ee2d
-\* pin crates/mergequeue/src/merge.rs fn land d93fe7c677bc
+\* pin crates/mergequeue/src/merge.rs fn land c3691bd782ba
 
 PRs == {Order[i] : i \in 1..Len(Order)}
 Ahead(p) == {Order[i] : i \in 1..(CHOOSE j \in 1..Len(Order) : Order[j] = p) - 1}

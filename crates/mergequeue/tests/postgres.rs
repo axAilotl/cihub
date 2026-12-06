@@ -924,7 +924,7 @@ impl SimQueue {
     }
 
     /// Waits until every delivery, fact and job is done; a check of the
-    /// configuration that waits for its moment of the hour is not work yet.
+    /// configuration or a PR observation scheduled for later is not work yet.
     async fn settle(&self) {
         for _ in 0..800 {
             let mut tx = begin_system(&self.pool).await.unwrap();
@@ -934,7 +934,7 @@ impl SimQueue {
                      OR EXISTS (SELECT 1 FROM jobs
                                 WHERE state = 'running'
                                    OR (state = 'queued'
-                                       AND (type NOT IN ('read_setup', 'read_repo_setup') OR run_after <= $1)))
+                                       AND (type NOT IN ('read_setup', 'read_repo_setup', 'observe_pr') OR run_after <= $1)))
                      OR EXISTS (SELECT 1 FROM queues WHERE dirty)",
             )
             .bind(self.clock.now())

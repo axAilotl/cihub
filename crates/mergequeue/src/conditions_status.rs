@@ -361,7 +361,8 @@ async fn schedule_undetermined_retries(
     let next_attempt = attempt + 1;
     let run_after = now + Duration::seconds(delay_secs);
     let subject = format!("undetermined-retry-{next_attempt}-{}", window(run_after));
-    for retry in observe_jobs_with_attempt(conn, target, &subject, undetermined, next_attempt).await?
+    for retry in
+        observe_jobs_with_attempt(conn, target, &subject, undetermined, next_attempt).await?
     {
         enqueue_job(conn, &retry, run_after, now).await?;
     }

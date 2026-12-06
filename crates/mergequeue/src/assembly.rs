@@ -1245,11 +1245,21 @@ mod tests {
             l.union_merge_files = Some(Setting::new(vec![order.to_owned()]));
         });
 
-        let assembled = build(&sim, &cfg, &target, &request(&base, vec![], vec![m1, m2, m3]))
-            .await
-            .unwrap();
+        let assembled = build(
+            &sim,
+            &cfg,
+            &target,
+            &request(&base, vec![], vec![m1, m2, m3]),
+        )
+        .await
+        .unwrap();
         let merged_order = sim
-            .file(&target.repo, &assembled.test_sha, order, JobClass::Speculate)
+            .file(
+                &target.repo,
+                &assembled.test_sha,
+                order,
+                JobClass::Speculate,
+            )
             .await
             .unwrap()
             .unwrap();

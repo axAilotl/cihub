@@ -182,7 +182,8 @@ pub(crate) async fn merge_pr(
             "{MERGE_PR}:{}-{subject}:codex-wait-{next_round}",
             request.item_id
         );
-        let retry_job = crate::jobs::job(&target, key, MERGE_PR, JobClass::Merge, json!(next_request));
+        let retry_job =
+            crate::jobs::job(&target, key, MERGE_PR, JobClass::Merge, json!(next_request));
         let mut tx = begin_system(pool).await?;
         enqueue_job(&mut tx, &retry_job, wait_until, now).await?;
         tx.commit().await?;
@@ -262,7 +263,10 @@ async fn codex_wait_deadline(
     class: JobClass,
     now: OffsetDateTime,
 ) -> Option<OffsetDateTime> {
-    match scm.pending_codex_trigger(&target.repo, pr_number, class).await {
+    match scm
+        .pending_codex_trigger(&target.repo, pr_number, class)
+        .await
+    {
         Ok(Some(triggered_at)) => next_codex_poll(triggered_at, now),
         Ok(None) => None,
         Err(err) => {
