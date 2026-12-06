@@ -111,6 +111,7 @@ struct Repo {
     rules: BTreeMap<String, RequiredChecks>,
     restrictions: BTreeMap<String, UpdateRestriction>,
     permissions: BTreeMap<String, Permission>,
+    diagnostics: Vec<cihub_domain::DiagnosticRequest>,
     cancelled_branches: Vec<String>,
 }
 
@@ -152,6 +153,7 @@ impl Sim {
                 rules: BTreeMap::new(),
                 restrictions: BTreeMap::new(),
                 permissions: BTreeMap::new(),
+                diagnostics: Vec::new(),
                 cancelled_branches: Vec::new(),
             };
             let added = state
@@ -196,6 +198,17 @@ impl Sim {
                 .repos
                 .get(&repo.external_id)
                 .and_then(|repo| repo.branches.get(branch).cloned())
+        })
+    }
+
+    /// Requests received by the simulated repository workflow, in dispatch order.
+    pub fn diagnostics(&self, repo: &RepoRef) -> Vec<cihub_domain::DiagnosticRequest> {
+        self.with(|state| {
+            state
+                .repos
+                .get(&repo.external_id)
+                .map(|repo| repo.diagnostics.clone())
+                .unwrap_or_default()
         })
     }
 

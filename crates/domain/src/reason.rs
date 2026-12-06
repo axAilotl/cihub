@@ -110,6 +110,8 @@ closed_enum! {
         QueueDraining,
         /// A submission came while the queue switches its mode.
         QueueSwitchingModes,
+        /// The same assertion failed on the exact base commit.
+        BaseRegression,
     }
 }
 
@@ -120,6 +122,7 @@ impl Reason {
     /// free rendering: the stable contract is `as_str`.
     pub fn describe(self) -> &'static str {
         match self {
+            Self::BaseRegression => "the same check failed on the target commit",
             Self::Submitted => "the PR was submitted to the queue",
             Self::MergeItemNowReady => "the PR is ready to be tested",
             Self::TestRunStarted => "a test run started",

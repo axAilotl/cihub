@@ -260,3 +260,81 @@ fn pr_numbers(numbers: impl IntoIterator<Item = i64>) -> Result<Vec<u64>, ApiErr
         .map(|number| Ok(u64::try_from(number)?))
         .collect()
 }
+
+/// Submit the receipt of a trusted diagnostic workflow
+///
+/// The queue pins the public ID of the trusted workflow token. The scheduler accepts
+/// only the first receipt matching the entire outstanding request. See
+/// specs/CI.md for the diagnostic request and receipt contract.
+#[utoipa::path(
+    post, path = "/orgs/{org}/repos/{repo}/runs/{run_id}/diagnostic",
+    tag = "Runs", params(RunPath), request_body = Object,
+    responses((status = 202, description = "Receipt submitted for correlation."), super::DiagnosticErrors),
+    security(("token" = ["queues:read"]))
+)]
+pub(super) async fn report_diagnostic(
+    grant: ApiGrant,
+    State(state): State<ApiState>,
+    ApiPath(path): ApiPath<RunPath>,
+    cihub_platform::ApiJson(receipt): cihub_platform::ApiJson<cihub_domain::DiagnosticReceipt>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    grant.require(ApiScope::QueuesRead)?;
+    let denied = || {
+        ApiError::new(
+            ErrorCode::ScopeMissing,
+            "the configured diagnostic reporter token is required".into(),
+        )
+    };
+    let cihub_platform::GrantActor::Token(token_id) = grant.actor else {
+        return Err(denied());
+    };
+
+    if path.run_id != receipt.request.binding.run_id.to_string() {
+        return Err(ApiError::invalid("the receipt identifies another run"));
+    }
+
+    let (mut tx, repo) = begin_repo(&state, &grant, &path.org, &path.repo).await?;
+    let queue: String = sqlx::query_scalar(
+        "SELECT r.queue_id FROM test_runs r JOIN queues q ON q.id = r.queue_id
+         WHERE r.id = $1 AND q.repo_id = $2",
+    )
+    .bind(&path.run_id)
+    .bind(repo.to_string())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| run_not_found(&path.run_id))?;
+
+    let queue_id = queue.parse()?;
+    let settings = crate::target::QueueTarget::load(&mut tx, queue_id)
+        .await?
+        .settings()?;
+    if !settings.diagnostics_enabled()
+        || settings.diagnostic_reporter_token_id.value != Some(token_id)
+    {
+        return Err(denied());
+    }
+
+    let evidence = serde_json::json!({
+        "observation_id": receipt.request.binding.observation_id,
+        "attempt": receipt.request.attempt,
+    });
+    super::audit(
+        &mut tx,
+        &grant,
+        "diagnostic.reported",
+        &path.run_id,
+        evidence,
+    )
+    .await?;
+    let fact = cihub_domain::EventKind::DiagnosticReported { receipt };
+    crate::jobs::give_back(
+        &mut tx,
+        grant.org_id,
+        queue_id,
+        vec![(super::actor(&grant), fact)],
+        (state.clock)(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(axum::http::StatusCode::ACCEPTED)
+}

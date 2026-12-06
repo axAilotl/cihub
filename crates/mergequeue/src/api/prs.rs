@@ -788,6 +788,13 @@ fn describe(kind: &EventKind) -> String {
         EventKind::ItemReadinessChanged { block_reasons, .. } => {
             blocks_sentence(block_reasons).unwrap_or_else(|| "nothing blocks the PR".to_owned())
         }
+        EventKind::DiagnosticRequested { .. } => "a check diagnostic was requested".to_owned(),
+        EventKind::DiagnosticReported { .. } => {
+            "the diagnostic workflow reported its result".to_owned()
+        }
+        EventKind::BaseRegressionDetected { .. } => {
+            "the failure reproduced on the target commit".to_owned()
+        }
         EventKind::ItemCancelRequested { .. } => "a cancellation was asked".to_owned(),
         EventKind::ItemRestartRequested { .. } => "a new test was asked".to_owned(),
         EventKind::MergeSucceeded { .. } => "the merge job merged the PR".to_owned(),

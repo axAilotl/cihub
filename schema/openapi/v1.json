@@ -4153,6 +4153,195 @@
         ]
       }
     },
+    "/orgs/{org}/repos/{repo}/runs/{run_id}/diagnostic": {
+      "post": {
+        "tags": [
+          "Runs"
+        ],
+        "summary": "Submit the receipt of a trusted diagnostic workflow",
+        "description": "The queue pins the public ID of the trusted workflow token. The scheduler accepts\nonly the first receipt matching the entire outstanding request. See\nspecs/CI.md for the diagnostic request and receipt contract.\n\n**Scope**: `queues:read`, for an API token, or for the role of the user of a session or their permission on the repository of the route.",
+        "operationId": "report_diagnostic",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "The slug of the organization.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "acme"
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "description": "The name of the repository in the organization.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "web"
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "description": "The identifier of the run.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "run_06cx8fn2wtgkyc9x5csgnm5r22ca6g0w"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Receipt submitted for correlation."
+          },
+          "400": {
+            "description": "- `invalid_request`: The body, the path or the query of the request is not valid.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "invalid_request": {
+                    "$ref": "#/components/examples/invalid_request"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "- `unauthorized`: No API token or session, or one that is unknown or expired.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "unauthorized": {
+                    "$ref": "#/components/examples/unauthorized"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "- `scope_missing`: The token, or the role of the user of the session or their permission on the repository, lacks the scope of the route.\n- `csrf_refused`: A request of a session that can change a state lacks the header `X-CSRF-Token`, or carries another token than the cookie `__Host-cihub_csrf`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "csrf_refused": {
+                    "$ref": "#/components/examples/csrf_refused"
+                  },
+                  "scope_missing": {
+                    "$ref": "#/components/examples/scope_missing"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "- `repo_not_found`: The organization has no repository with this name.\n- `run_not_found`: The organization has no run with this identifier.\n- `org_not_found`: No organization has this slug, or the token or the user does not belong to it.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "org_not_found": {
+                    "$ref": "#/components/examples/org_not_found"
+                  },
+                  "repo_not_found": {
+                    "$ref": "#/components/examples/repo_not_found"
+                  },
+                  "run_not_found": {
+                    "$ref": "#/components/examples/run_not_found"
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "- `rate_limited`: The token, the session or the client address made too many requests in the minute (600 for a token or a session, 120 for the sign-in of the command line): retry after `Retry-After` seconds.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "The seconds to wait before the next request."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "rate_limited": {
+                    "$ref": "#/components/examples/rate_limited"
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "- `internal`: The server failed; the logs of the instance say why.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "internal": {
+                    "$ref": "#/components/examples/internal"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "- `scm_unavailable`: The SCM did not answer the check of the access of the person of the session: try again in a moment.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "scm_unavailable": {
+                    "$ref": "#/components/examples/scm_unavailable"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": [
+              "queues:read"
+            ]
+          },
+          {
+            "session": []
+          }
+        ]
+      }
+    },
     "/orgs/{org}/repos/{repo}/sync": {
       "post": {
         "tags": [
@@ -5364,7 +5553,10 @@
           "group.transitioned",
           "run.transitioned",
           "queue.transitioned",
-          "queue.window_changed"
+          "queue.window_changed",
+          "diagnostic.requested",
+          "diagnostic.reported",
+          "base.regression_detected"
         ]
       },
       "Finding": {
@@ -6628,7 +6820,8 @@
           "mode_changed",
           "mode_switch_completed",
           "queue_draining",
-          "queue_switching_modes"
+          "queue_switching_modes",
+          "base_regression"
         ]
       },
       "ReasonCount": {

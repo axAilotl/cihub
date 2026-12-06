@@ -756,12 +756,11 @@ pub(crate) async fn cancel_run_workflows(
     let request: CleanupTestBranch = read_payload(job)?;
     let target = target_of(pool, job).await?;
     let mut tx = begin_system(pool).await?;
-    let run: Option<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT test_branch, status::text, test_sha FROM test_runs WHERE id = $1",
-    )
-    .bind(request.run_id.to_string())
-    .fetch_optional(&mut *tx)
-    .await?;
+    let run: Option<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT test_branch, status::text, test_sha FROM test_runs WHERE id = $1")
+            .bind(request.run_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
 
     tx.commit().await?;
 
@@ -1308,11 +1307,21 @@ mod tests {
             l.union_merge_files = Some(Setting::new(vec![order.to_owned()]));
         });
 
-        let assembled = build(&sim, &cfg, &target, &request(&base, vec![], vec![m1, m2, m3]))
-            .await
-            .unwrap();
+        let assembled = build(
+            &sim,
+            &cfg,
+            &target,
+            &request(&base, vec![], vec![m1, m2, m3]),
+        )
+        .await
+        .unwrap();
         let merged_order = sim
-            .file(&target.repo, &assembled.test_sha, order, JobClass::Speculate)
+            .file(
+                &target.repo,
+                &assembled.test_sha,
+                order,
+                JobClass::Speculate,
+            )
             .await
             .unwrap()
             .unwrap();

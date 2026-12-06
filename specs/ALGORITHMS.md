@@ -192,3 +192,9 @@ Code: `crates/mq-core/src/plan/reads.rs` (`READ_POINTS`, `CHECK_READ_EVERY`, `TA
 - **ALG-44** The checks of a run without a report are read every 10 minutes, the head of the target every 5 minutes
   while the queue has work. A lost webhook delays the queue; it never blocks it.
 - **ALG-45** `not_ready_timeout_hours` cancels an item that never became ready; `testing_timeout_minutes` ends a run.
+
+A failed singleton can wait in its existing testing state for a bounded diagnostic (see `specs/CI.md`).
+Multiple independent failing observations or a timeout stay red. A reproduced base assertion interrupts the run,
+dissolves the group, returns its original submission to pending and pauses the queue in one reconciliation.
+Resume retests the submission. An isolated retry proves the candidate only when the complete required suite passes
+on the bound test commit on a verified different host. Ordinary merge-time guards still apply.

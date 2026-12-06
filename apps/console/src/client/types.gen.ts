@@ -301,7 +301,7 @@ export type EventList = {
     has_more: boolean;
 };
 
-export type EventType = 'item.submitted' | 'item.cancel_requested' | 'item.restart_requested' | 'pr.observed' | 'target.pushed' | 'check.observed' | 'targets.received' | 'test_branch.assembled' | 'test_branch.assembly_failed' | 'merge.succeeded' | 'merge.failed' | 'queue.control_requested' | 'queue.settings_changed' | 'access.lost' | 'access.restored' | 'item.transitioned' | 'item.readiness_changed' | 'queue.renumbered' | 'group.formed' | 'group.transitioned' | 'run.transitioned' | 'queue.transitioned' | 'queue.window_changed';
+export type EventType = 'item.submitted' | 'item.cancel_requested' | 'item.restart_requested' | 'pr.observed' | 'target.pushed' | 'check.observed' | 'targets.received' | 'test_branch.assembled' | 'test_branch.assembly_failed' | 'merge.succeeded' | 'merge.failed' | 'queue.control_requested' | 'queue.settings_changed' | 'access.lost' | 'access.restored' | 'item.transitioned' | 'item.readiness_changed' | 'queue.renumbered' | 'group.formed' | 'group.transitioned' | 'run.transitioned' | 'queue.transitioned' | 'queue.window_changed' | 'diagnostic.requested' | 'diagnostic.reported' | 'base.regression_detected';
 
 /**
  * A point of the configuration of the SCM that the queue needs.
@@ -1032,7 +1032,7 @@ export type QueueMode = 'single' | 'parallel';
 
 export type QueueState = 'running' | 'paused' | 'draining' | 'switching_modes';
 
-export type Reason = 'submitted' | 'merge_item_now_ready' | 'test_run_started' | 'failure_budget_retry' | 'manual_push_to_target_branch' | 'prerequisite_merge_item_failed' | 'prerequisite_merge_item_cancelled' | 'prerequisite_merge_item_manually_merged' | 'batch_member_left' | 'tests_restarted_by_user' | 'tests_restarted_by_api_request' | 'skip_the_line_interrupted' | 'bisection_required' | 'bisection_test_run_passed' | 'test_run_passed' | 'successor_test_run_passed' | 'passed_by_optimization' | 'merge_graph_merge' | 'merge_graph_direct_merge' | 'manual_merge' | 'user_requested' | 'admin_requested' | 'pr_closed' | 'pr_pushed_to' | 'pr_base_branch_changed' | 'pr_converted_to_draft' | 'label_removed' | 'not_ready_timeout_expired' | 'start_test_run_invalid_event' | 'start_test_run_merge_conflict' | 'start_test_run_config_parsing_failure' | 'start_test_run_config_bad_version' | 'start_test_run_config_missing_required_statuses' | 'start_test_run_config_bad_required_statuses' | 'start_test_run_no_required_statuses' | 'start_test_run_retry_exhausted' | 'start_test_run_draft_prs_not_allowed' | 'start_test_run_permissions_block_test_branch' | 'test_run_required_status_failed' | 'test_run_timeout' | 'merge_rejected' | 'direct_merge_rejected' | 'merge_rate_limit_exceeded' | 'merge_branch_protection_unmet' | 'merge_already_in_progress' | 'merge_repeated_server_errors' | 'pr_updated_at_merge_time' | 'test_branch_assembled' | 'mode_changed' | 'mode_switch_completed' | 'queue_draining' | 'queue_switching_modes';
+export type Reason = 'submitted' | 'merge_item_now_ready' | 'test_run_started' | 'failure_budget_retry' | 'manual_push_to_target_branch' | 'prerequisite_merge_item_failed' | 'prerequisite_merge_item_cancelled' | 'prerequisite_merge_item_manually_merged' | 'batch_member_left' | 'tests_restarted_by_user' | 'tests_restarted_by_api_request' | 'skip_the_line_interrupted' | 'bisection_required' | 'bisection_test_run_passed' | 'test_run_passed' | 'successor_test_run_passed' | 'passed_by_optimization' | 'merge_graph_merge' | 'merge_graph_direct_merge' | 'manual_merge' | 'user_requested' | 'admin_requested' | 'pr_closed' | 'pr_pushed_to' | 'pr_base_branch_changed' | 'pr_converted_to_draft' | 'label_removed' | 'not_ready_timeout_expired' | 'start_test_run_invalid_event' | 'start_test_run_merge_conflict' | 'start_test_run_config_parsing_failure' | 'start_test_run_config_bad_version' | 'start_test_run_config_missing_required_statuses' | 'start_test_run_config_bad_required_statuses' | 'start_test_run_no_required_statuses' | 'start_test_run_retry_exhausted' | 'start_test_run_draft_prs_not_allowed' | 'start_test_run_permissions_block_test_branch' | 'test_run_required_status_failed' | 'test_run_timeout' | 'merge_rejected' | 'direct_merge_rejected' | 'merge_rate_limit_exceeded' | 'merge_branch_protection_unmet' | 'merge_already_in_progress' | 'merge_repeated_server_errors' | 'pr_updated_at_merge_time' | 'test_branch_assembled' | 'mode_changed' | 'mode_switch_completed' | 'queue_draining' | 'queue_switching_modes' | 'base_regression';
 
 /**
  * How many PRs ended for a reason.
@@ -3068,6 +3068,71 @@ export type GetRunResponses = {
 };
 
 export type GetRunResponse = GetRunResponses[keyof GetRunResponses];
+
+export type ReportDiagnosticData = {
+    body: {
+        [key: string]: unknown;
+    };
+    path: {
+        /**
+         * The slug of the organization.
+         */
+        org: string;
+        /**
+         * The name of the repository in the organization.
+         */
+        repo: string;
+        /**
+         * The identifier of the run.
+         */
+        run_id: string;
+    };
+    query?: never;
+    url: '/orgs/{org}/repos/{repo}/runs/{run_id}/diagnostic';
+};
+
+export type ReportDiagnosticErrors = {
+    /**
+     * - `invalid_request`: The body, the path or the query of the request is not valid.
+     */
+    400: Problem;
+    /**
+     * - `unauthorized`: No API token or session, or one that is unknown or expired.
+     */
+    401: Problem;
+    /**
+     * - `scope_missing`: The token, or the role of the user of the session or their permission on the repository, lacks the scope of the route.
+     * - `csrf_refused`: A request of a session that can change a state lacks the header `X-CSRF-Token`, or carries another token than the cookie `__Host-cihub_csrf`.
+     */
+    403: Problem;
+    /**
+     * - `repo_not_found`: The organization has no repository with this name.
+     * - `run_not_found`: The organization has no run with this identifier.
+     * - `org_not_found`: No organization has this slug, or the token or the user does not belong to it.
+     */
+    404: Problem;
+    /**
+     * - `rate_limited`: The token, the session or the client address made too many requests in the minute (600 for a token or a session, 120 for the sign-in of the command line): retry after `Retry-After` seconds.
+     */
+    429: Problem;
+    /**
+     * - `internal`: The server failed; the logs of the instance say why.
+     */
+    500: Problem;
+    /**
+     * - `scm_unavailable`: The SCM did not answer the check of the access of the person of the session: try again in a moment.
+     */
+    503: Problem;
+};
+
+export type ReportDiagnosticError = ReportDiagnosticErrors[keyof ReportDiagnosticErrors];
+
+export type ReportDiagnosticResponses = {
+    /**
+     * Receipt submitted for correlation.
+     */
+    202: unknown;
+};
 
 export type SyncRepoData = {
     body?: never;

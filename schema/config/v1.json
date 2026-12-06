@@ -155,6 +155,36 @@
         }
       }
     },
+    "diagnostic_reporter_token_id": {
+      "type": "string",
+      "description": "Public typed identifier of the trusted workflow's receipt token. Required when diagnostics are enabled."
+    },
+    "base_replay_attempts": {
+      "description": "Maximum base replays for one failed candidate check.",
+      "type": "integer",
+      "default": 0,
+      "minimum": 0,
+      "maximum": 2
+    },
+    "diagnostic_timeout_minutes": {
+      "description": "Total deadline for classification and all its attempts.",
+      "type": "integer",
+      "default": 10,
+      "minimum": 1,
+      "maximum": 30
+    },
+    "diagnostic_concurrency": {
+      "description": "Maximum simultaneous candidate diagnostics per queue.",
+      "type": "integer",
+      "default": 1,
+      "minimum": 1,
+      "maximum": 4
+    },
+    "retry_runner_failure": {
+      "description": "Allow one retry on a proven different runner after a confirmed runner failure.",
+      "type": "boolean",
+      "default": false
+    },
     "fail_fast_on_any_check_failure": {
       "description": "When true, any check on the test commit that concludes failure or timed_out fails the run immediately instead of waiting for rollup checks in required_statuses. Default false.",
       "type": "boolean"
@@ -376,6 +406,21 @@
         "batching": {
           "$ref": "#/definitions/batching"
         },
+        "diagnostic_reporter_token_id": {
+          "$ref": "#/definitions/diagnostic_reporter_token_id"
+        },
+        "base_replay_attempts": {
+          "$ref": "#/definitions/base_replay_attempts"
+        },
+        "diagnostic_timeout_minutes": {
+          "$ref": "#/definitions/diagnostic_timeout_minutes"
+        },
+        "diagnostic_concurrency": {
+          "$ref": "#/definitions/diagnostic_concurrency"
+        },
+        "retry_runner_failure": {
+          "$ref": "#/definitions/retry_runner_failure"
+        },
         "fail_fast_on_any_check_failure": {
           "$ref": "#/definitions/fail_fast_on_any_check_failure"
         },
@@ -481,6 +526,21 @@
         },
         "batching": {
           "$ref": "#/definitions/batching"
+        },
+        "diagnostic_reporter_token_id": {
+          "$ref": "#/definitions/diagnostic_reporter_token_id"
+        },
+        "base_replay_attempts": {
+          "$ref": "#/definitions/base_replay_attempts"
+        },
+        "diagnostic_timeout_minutes": {
+          "$ref": "#/definitions/diagnostic_timeout_minutes"
+        },
+        "diagnostic_concurrency": {
+          "$ref": "#/definitions/diagnostic_concurrency"
+        },
+        "retry_runner_failure": {
+          "$ref": "#/definitions/retry_runner_failure"
         },
         "fail_fast_on_any_check_failure": {
           "$ref": "#/definitions/fail_fast_on_any_check_failure"

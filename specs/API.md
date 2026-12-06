@@ -136,3 +136,7 @@ Code: `crates/cli/src/output.rs`, `crates/cli/src/queue.rs`
   for `failed` or `cancelled`, so that a script can wait on it.
 - **API-40** A watch reads again on each change of its queue on the stream and each time the stream opens again;
   when the server refuses one more stream, it reads at a fixed interval.
+
+A diagnostic reporter submits a receipt with `POST /orgs/{org}/repos/{repo}/runs/{run_id}/diagnostic`.
+Only the configured API token with `queues:read` can report. A different token or a session receives 403.
+The receipt format and the meaning of HTTP 202 are in `specs/CI.md`.

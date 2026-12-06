@@ -137,6 +137,11 @@ pub(super) fn wake_at(
     reads
         .chain(timeouts)
         .chain(runs)
+        .chain(
+            s.runs_in_progress()
+                .filter_map(|r| s.diagnostics.get(&r.id).map(|d| d.request.deadline))
+                .filter(|at| *at > now),
+        )
         .chain(target)
         .chain(batch)
         .min()

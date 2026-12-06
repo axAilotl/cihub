@@ -151,3 +151,19 @@ Code: `schema/config/v1.json`, `crates/config/tests/schema.rs`
 - **CFG-39** A file declares the schema on its first line, as the example above does (a test parses that example);
   `v1` is the `version: 1` of the file.
 - **CFG-40** The site (`apps/website/`) publishes the schema of `main` at `https://cihub.io/schema/config/v1.json`.
+
+## Failure diagnostics
+
+Both features default off. They apply at queue or defaults level. Enabling either requires
+`diagnostic_reporter_token_id`, the **public ID** of the CIHub API token held by the trusted reporting step.
+The token needs `queues:read`. Keep its bearer secret in the CI credential store.
+
+| Setting | Default | Range |
+| --- | --- | --- |
+| `base_replay_attempts` | 0 | 0–2 attempts per candidate diagnosis |
+| `diagnostic_timeout_minutes` | 10 | 1–30 minutes total, also capped by the candidate testing deadline |
+| `diagnostic_concurrency` | 1 | 1–4 active diagnostic candidates per queue, including inspection |
+| `retry_runner_failure` | false | Enable one runner-excluding retry per queued submission |
+
+When the pool is full, the failure takes the red path. An opted-in singleton check failure cannot use the generic
+failure budget to retry after diagnosis. See `specs/CI.md` for the execution and receipt protocol.

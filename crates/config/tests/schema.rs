@@ -102,9 +102,29 @@ fn the_keys_are_those_of_the_parser() {
 /// Whether the parser takes `line` in a queue, alone or with the strategy
 /// that some values need.
 fn takes(line: &str) -> bool {
-    ["", "    strategy: sequential\n"]
-        .iter()
-        .any(|context| RepoConfig::parse(&queue(&format!("{context}{line}"))).is_ok())
+    ["", "    strategy: sequential\n"].iter().any(|context| {
+        RepoConfig::parse(&queue(&format!(
+            "    diagnostic_reporter_token_id: apitoken_00000000000000000000000006mqrpny\n{context}{line}"
+        )))
+        .is_ok()
+    })
+}
+
+#[test]
+fn existing_configs_disable_diagnostics_and_enabling_them_requires_a_reporter() {
+    let defaults = RepoConfig::parse(&queue(""))
+        .unwrap()
+        .settings("main")
+        .unwrap();
+    assert!(!defaults.diagnostics_enabled());
+    assert_eq!(defaults.base_replay_attempts.value, 0);
+    assert_eq!(defaults.diagnostic_concurrency.value, 1);
+    assert_eq!(defaults.diagnostic_timeout_minutes.value, 10);
+    for enabled in ["base_replay_attempts: 1", "retry_runner_failure: true"] {
+        let error = RepoConfig::parse(&queue(&format!("    {enabled}\n"))).unwrap_err();
+        assert!(error.message.contains("diagnostic_reporter_token_id"));
+        assert!(takes(&format!("    {enabled}\n")));
+    }
 }
 
 fn enum_values(node: &Value) -> Option<BTreeSet<String>> {

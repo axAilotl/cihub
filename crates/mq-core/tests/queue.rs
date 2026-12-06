@@ -645,7 +645,7 @@ fn a_merge_advances_target_head_before_the_push_webhook_arrives() {
         group2.base_sha, "m1",
         "next group uses merged_sha, not stale pre-merge head"
     );
-    assert!(group2.predecessor_ids.is_empty());
+    assert_eq!(group2.predecessor_ids, []);
 
     // When the confirming push webhook for m1 arrives later, it is applied once
     // without restarting PR 2 (preserving replay compatibility), and a duplicate
@@ -1645,8 +1645,14 @@ fn fail_fast_on_any_check_failure_evicts_before_rollup_finishes() {
     };
 
     // Neutral/skipped non-required checks do not trip fail-fast.
-    w.fact(Actor::System, report("Greptile Security", CheckConclusion::Neutral));
-    w.fact(Actor::System, report("Web compiles", CheckConclusion::Skipped));
+    w.fact(
+        Actor::System,
+        report("Greptile Security", CheckConclusion::Neutral),
+    );
+    w.fact(
+        Actor::System,
+        report("Web compiles", CheckConclusion::Skipped),
+    );
     assert_eq!(w.snapshot.runs[&run].status, RunStatus::InProgress);
 
     // Any non-required check concluding Failure fails the run immediately and names it.

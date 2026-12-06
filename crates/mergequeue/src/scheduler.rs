@@ -174,6 +174,12 @@ impl Reconciler {
         written += log.write(conn, facts).await?.len();
 
         let plan = plan(&log.snapshot, &settings, now)?;
+        jobs.extend(plan.decisions.iter().filter_map(|event| {
+            let EventKind::DiagnosticRequested { request } = &event.kind else {
+                return None;
+            };
+            Some(crate::diagnostic::dispatch_job(&target, event.id, request))
+        }));
         let ended = ended_runs(&plan.decisions);
         let decisions = log.write(conn, plan.decisions).await?.len();
         let converge = Converge {

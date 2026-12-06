@@ -97,6 +97,10 @@ and 14 after lot 9, lots 10c and 10d after lot 10b, lot 9c after lot 10d, and lo
 
 Lots 0 to 8 are done; the git history keeps their tracking.
 
+**Fork tracking (CIS-418, queue policy).** Round 1 adds opt-in pre-eviction diagnostics, a protected workflow
+receipt and one incident per queue/base. The simulator and Postgres scenarios exercise the decision and delivery paths.
+The downstream workflow, runner isolation check and notifier integration remain for Round 2.
+
 ### Lot 9: surfaces: PR, API, CLI
 
 - **Goal**: let humans and the CI use the queue; end of phase 1.

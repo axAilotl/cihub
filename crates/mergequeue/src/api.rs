@@ -85,6 +85,7 @@ struct ApiState {
         prs::submit,
         prs::cancel,
         prs::restart,
+        runs::report_diagnostic,
         runs::get_run,
         repos::list_repos,
         repos::get_repo,
@@ -186,6 +187,10 @@ pub(crate) fn api(pool: PgPool, clock: Clock, scm: Arc<dyn Scm>) -> ModuleApi {
         .route(
             "/orgs/{org}/repos/{repo}/prs/{number}/restart",
             post(prs::restart),
+        )
+        .route(
+            "/orgs/{org}/repos/{repo}/runs/{run_id}/diagnostic",
+            post(runs::report_diagnostic),
         )
         .route("/orgs/{org}/repos/{repo}/runs/{run_id}", get(runs::get_run))
         .with_state(ApiState { pool, clock, scm });
@@ -317,6 +322,7 @@ route_errors!(
         ErrorCode::ItemNotInTest,
     ]
 );
+route_errors!(DiagnosticErrors: &[ErrorCode::InvalidRequest, ErrorCode::RepoNotFound, ErrorCode::RunNotFound]);
 route_errors!(RunErrors: &[ErrorCode::RepoNotFound, ErrorCode::RunNotFound]);
 route_errors!(RepoListErrors: PAGE_ERRORS);
 route_errors!(RepoErrors: &[ErrorCode::RepoNotFound]);

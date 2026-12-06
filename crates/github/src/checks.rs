@@ -1,7 +1,7 @@
 //! The checks of a commit and the commit statuses that CIHub sets: the
 //! check runs and statuses of GitHub as neutral check reports.
 
-use cihub_domain::{CheckKind, CheckReport, CheckStatus, JobClass};
+use cihub_domain::{CheckKind, CheckReport, JobClass};
 use cihub_scm::{CommitStatus, RepoRef, ScmError, StatusUpdate};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 use crate::GithubApp;
 use crate::client::{PER_PAGE, encode};
 use crate::graphql::{Nodes, decode};
-use crate::translate::{check_conclusion, check_run_status, status_report};
+use crate::translate::{check_run_status, completed_conclusion, status_report};
 
 /// The GraphQL fragment that reads the checks and the statuses of a commit. It
 /// reads [`MAX_CHECKS_PER_READ`](cihub_scm::MAX_CHECKS_PER_READ) contexts at most and does not page.
@@ -89,9 +89,7 @@ pub(crate) fn check_reports(rollup: Option<Rollup>) -> Vec<CheckReport> {
                     name,
                     kind: CheckKind::Check,
                     status,
-                    conclusion: (status == CheckStatus::Completed)
-                        .then(|| conclusion.as_deref().map(check_conclusion))
-                        .flatten(),
+                    conclusion: completed_conclusion(status, conclusion.as_deref()),
                     details_url,
                     started_at,
                     completed_at,
@@ -214,7 +212,7 @@ pub(crate) async fn cancel_branch_runs(
 
 #[cfg(test)]
 mod tests {
-    use cihub_domain::CheckConclusion;
+    use cihub_domain::{CheckConclusion, CheckStatus};
     use time::macros::datetime;
 
     use super::*;

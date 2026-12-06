@@ -66,3 +66,8 @@ Code: `crates/domain/src/group.rs` (`GroupState`), `crates/domain/src/run.rs` (`
   that check, as a rerun does. GitHub does not order its deliveries: a late `queued` or `in_progress` of the same
   execution is ignored.
 - **DOM-18** A job that fails reports an error (`JobError`), never a reason: `plan` chooses the reason.
+
+The diagnostic contract is in `crates/domain/src/diagnostic.rs`. The `diagnostic.requested` decision and
+`diagnostic.reported` fact bind the workflow to the same execution. The `base.regression_detected` decision is
+the durable incident notification. Consumers checkpoint the queue log and deduplicate pages by queue ID and base SHA.
+The `base_regression` transition reason explains the interrupted run, requeued item and pause.

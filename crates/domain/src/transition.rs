@@ -133,10 +133,14 @@ const UPSTREAM_CHANGED: [Reason; 5] = [
     R::PrerequisiteMergeItemManuallyMerged,
     R::BatchMemberLeft,
 ];
-const RESTARTED: [Reason; 2] = [R::TestsRestartedByUser, R::TestsRestartedByApiRequest];
-const TESTING_TO_PENDING: [Reason; 8] =
+const RESTARTED: [Reason; 3] = [
+    R::BaseRegression,
+    R::TestsRestartedByUser,
+    R::TestsRestartedByApiRequest,
+];
+const TESTING_TO_PENDING: [Reason; 9] =
     concat(&[&UPSTREAM_CHANGED, &RESTARTED, &[R::SkipTheLineInterrupted]]);
-const PENDING_FAILURE_TO_PENDING: [Reason; 10] = concat(&[
+const PENDING_FAILURE_TO_PENDING: [Reason; 11] = concat(&[
     &TESTING_TO_PENDING,
     &[R::BisectionRequired, R::BisectionTestRunPassed],
 ]);
@@ -144,13 +148,13 @@ const TESTS_PASSED_TO_PENDING: [Reason; 6] =
     concat(&[&[R::SkipTheLineInterrupted], &UPSTREAM_CHANGED]);
 /// The reason that the item which causes the give-up receives, other than a
 /// cancellation.
-const GIVEN_UP: [Reason; 18] = concat(&[
+const GIVEN_UP: [Reason; 19] = concat(&[
     &PENDING_FAILURE_TO_PENDING,
     &[R::ManualMerge, R::StartTestRunMergeConflict],
     &MERGE_FAILED,
 ]);
-const DISSOLVED: [Reason; 25] = concat(&[&GIVEN_UP, &CANCELLED]);
-const INTERRUPTED: [Reason; 19] = concat(&[&[R::PassedByOptimization], &GIVEN_UP]);
+const DISSOLVED: [Reason; 26] = concat(&[&GIVEN_UP, &CANCELLED]);
+const INTERRUPTED: [Reason; 20] = concat(&[&[R::PassedByOptimization], &GIVEN_UP]);
 
 impl Lifecycle for ItemState {
     fn allowed_reasons(from: Option<Self>, to: Self) -> &'static [Reason] {
@@ -224,9 +228,12 @@ impl Lifecycle for QueueState {
     fn allowed_reasons(from: Option<Self>, to: Self) -> &'static [Reason] {
         use QueueState as S;
         match (from, to) {
-            (Some(S::Running | S::Draining | S::SwitchingModes), S::Paused)
-            | (Some(S::Paused | S::Draining), S::Running)
-            | (Some(S::Running), S::Draining) => &[R::AdminRequested],
+            (Some(S::Running | S::Draining | S::SwitchingModes), S::Paused) => {
+                &[R::AdminRequested, R::BaseRegression]
+            }
+            (Some(S::Paused | S::Draining), S::Running) | (Some(S::Running), S::Draining) => {
+                &[R::AdminRequested]
+            }
             (Some(S::Running), S::SwitchingModes) => &[R::ModeChanged],
             (Some(S::SwitchingModes), S::Running) => &[R::ModeSwitchCompleted],
             _ => &[],
@@ -296,7 +303,11 @@ mod tests {
         "prerequisite_merge_item_manually_merged",
         "batch_member_left",
     ];
-    const RESTARTED: &[&str] = &["tests_restarted_by_user", "tests_restarted_by_api_request"];
+    const RESTARTED: &[&str] = &[
+        "base_regression",
+        "tests_restarted_by_user",
+        "tests_restarted_by_api_request",
+    ];
     const MERGE_FAILED: &[&str] = &[
         "merge_rejected",
         "merge_rate_limit_exceeded",
@@ -511,7 +522,7 @@ mod tests {
             (
                 &[Some(S::Running), Some(S::Draining), Some(S::SwitchingModes)],
                 S::Paused,
-                &["admin_requested"],
+                &["admin_requested", "base_regression"],
             ),
             (&[Some(S::Paused)], S::Running, &["admin_requested"]),
             (&[Some(S::Running)], S::Draining, &["admin_requested"]),

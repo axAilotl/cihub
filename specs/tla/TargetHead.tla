@@ -24,7 +24,7 @@
 \* pin crates/mergequeue/src/scheduler.rs region target-push-waits ac129f906ff4
 \* pin crates/mergequeue/src/repair.rs fn merge_in_flight 213da43850cc
 \* pin crates/mergequeue/src/repair.rs fn read_target c7921157b849
-\* pin crates/mergequeue/src/merge.rs fn land d93fe7c677bc
+\* pin crates/mergequeue/src/merge.rs fn land c3691bd782ba
 
 EXTENDS Naturals, Sequences, FiniteSets
 

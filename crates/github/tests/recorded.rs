@@ -1390,3 +1390,14 @@ async fn cancel_branch_runs_treats_404_as_ok_and_reports_forbidden() {
     assert!(matches!(err, ScmError::Forbidden(_)), "{err:?}");
     replay.finish();
 }
+
+#[tokio::test]
+async fn diagnostic_dispatch_uses_the_repository_endpoint() {
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let accepted = answer("POST", "/repos/acme/app/dispatches", 204, json!(null));
+    let replay = Replay::start(vec![token("7", now), accepted]).await;
+    let app = app(&replay.url, now);
+
+    contract::diagnostic(&app, &repo("7", "acme", "app")).await;
+    replay.finish();
+}

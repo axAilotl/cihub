@@ -116,6 +116,13 @@ pub enum Subject {
     Run(RunId),
 }
 
+/// Replayable state of one candidate investigation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub request: cihub_domain::DiagnosticRequest,
+    pub receipt: Option<Observed<cihub_domain::DiagnosticReceipt>>,
+}
+
 /// The state of a queue. Concluded entities leave it when no live group
 /// cites them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +141,15 @@ pub struct Snapshot {
     pub requested_mode: QueueMode,
     pub window: Option<u32>,
     pub events_applied: u64,
+    /// Latest diagnostic dispatch and its first correlated receipt, by run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub diagnostics: BTreeMap<RunId, Diagnostic>,
+    /// Submissions that consumed their one alternate-runner attempt.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retried_items: BTreeSet<ItemId>,
+    /// Incident notifications already emitted for this queue.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub incident_bases: BTreeSet<String>,
     pub target: TargetBranch,
     pub items: BTreeMap<ItemId, Item>,
     pub groups: BTreeMap<GroupId, TestGroup>,
@@ -221,6 +237,9 @@ impl Snapshot {
             requested_mode: mode,
             window: None,
             events_applied: 0,
+            diagnostics: BTreeMap::new(),
+            retried_items: BTreeSet::new(),
+            incident_bases: BTreeSet::new(),
             target: TargetBranch::default(),
             items: BTreeMap::new(),
             groups: BTreeMap::new(),

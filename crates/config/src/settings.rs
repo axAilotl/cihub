@@ -93,6 +93,16 @@ settings! {
     /// `timed_out` fails the run immediately instead of waiting for rollup
     /// checks in `required_statuses` to finish.
     fail_fast_on_any_check_failure: bool = false;
+    /// Public ID of the token held by the trusted diagnostic workflow.
+    diagnostic_reporter_token_id: Option<cihub_domain::ApiTokenId> = None;
+    /// Maximum base replays for one failed candidate check.
+    base_replay_attempts: u32 = 0;
+    /// Total deadline for classification and all its attempts.
+    diagnostic_timeout_minutes: u32 = 10;
+    /// Maximum simultaneous candidate diagnostics per queue.
+    diagnostic_concurrency: u32 = 1;
+    /// Allow one retry on a proven different runner after a confirmed runner failure.
+    retry_runner_failure: bool = false;
     failure_budget_retries: u32 = 1;
     optimistic_merging: bool = false;
     pending_failure_depth: u32 = 0;
@@ -217,7 +227,21 @@ impl QueueSettings {
         Ok(settings)
     }
 
+    /// Whether a singleton check failure uses the pre-eviction diagnostic policy.
+    pub fn diagnostics_enabled(&self) -> bool {
+        self.base_replay_attempts.value > 0 || self.retry_runner_failure.value
+    }
+
     fn check(&self) -> Result<(), ConfigError> {
+        if self.diagnostics_enabled() && self.diagnostic_reporter_token_id.value.is_none() {
+            return Err(ConfigError::parsing(
+                self.base_replay_attempts
+                    .at
+                    .or(self.retry_runner_failure.at),
+                "diagnostics require diagnostic_reporter_token_id",
+            ));
+        }
+
         let (floor, ceiling) = (&self.window_floor, &self.window_ceiling);
         if floor.value > ceiling.value {
             return Err(ConfigError::parsing(
@@ -287,6 +311,17 @@ impl Layer {
                 &self.failure_budget_retries,
                 "failure_budget.retries",
                 0..=10,
+            ),
+            (&self.base_replay_attempts, "base_replay_attempts", 0..=2),
+            (
+                &self.diagnostic_timeout_minutes,
+                "diagnostic_timeout_minutes",
+                1..=30,
+            ),
+            (
+                &self.diagnostic_concurrency,
+                "diagnostic_concurrency",
+                1..=4,
             ),
             (&self.pending_failure_depth, "pending_failure_depth", 0..=10),
             (

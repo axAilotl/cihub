@@ -136,6 +136,29 @@ impl RepoCalls for GithubApp {
         Box::pin(git::delete_branch(self, repo, branch, class))
     }
 
+    fn dispatch_diagnostic<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        request: &'a cihub_domain::DiagnosticRequest,
+        class: JobClass,
+    ) -> ScmFuture<'a, ()> {
+        Box::pin(async move {
+            let body = serde_json::json!({ "event_type": "cihub_diagnostic", "client_payload": { "request": request } });
+            let answer = self
+                .rest(
+                    repo,
+                    class,
+                    reqwest::Method::POST,
+                    "/dispatches",
+                    Some(body),
+                )
+                .await?;
+            answer
+                .expect_status(&[reqwest::StatusCode::NO_CONTENT])
+                .map(drop)
+        })
+    }
+
     fn cancel_branch_runs<'a>(
         &'a self,
         repo: &'a RepoRef,
