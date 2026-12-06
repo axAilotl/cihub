@@ -77,15 +77,18 @@ async fn observe_jobs_with_attempt(
     attempt: u8,
 ) -> Result<Vec<Job>, MergeQueueError> {
     let numbers: Vec<i64> = prs.iter().filter_map(|n| i64::try_from(*n).ok()).collect();
+    // A delayed mergeability retry must not suppress a fresh webhook read.
     let unread: Vec<i64> = sqlx::query_scalar(
         "SELECT pr FROM unnest($2::bigint[]) AS p (pr)
          WHERE NOT EXISTS (SELECT 1 FROM jobs
                            WHERE queue_id = $1 AND type = $3 AND state = 'queued'
+                             AND ($4 OR coalesce((payload->>'attempt')::integer, 0) = 0)
                              AND payload->'prs' @> to_jsonb(p.pr))",
     )
     .bind(target.queue_id.to_string())
     .bind(&numbers)
     .bind(OBSERVE_PR)
+    .bind(attempt > 0)
     .fetch_all(conn)
     .await?;
     let unread: Vec<u64> = unread
