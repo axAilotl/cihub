@@ -125,3 +125,7 @@ Code: `migrations/20261026100900_create_audit_log.up.sql`, `crates/mergequeue/sr
   transaction of the action.
 - **SEC-36** Reading the audit log needs `queues:write`: an `admin` of the organization, or a token with that
   scope.
+
+Diagnostic receipts require an authenticated API token whose public ID matches the target configuration's
+`diagnostic_reporter_token_id`. A session or another organization token cannot report, even with queue-write access.
+A trusted CI step holds the bearer credential and verifies the run metadata separately from executing candidate code.

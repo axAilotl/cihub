@@ -203,6 +203,18 @@ impl RepoCalls for Sim {
         })
     }
 
+    fn dispatch_diagnostic<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        request: &'a cihub_domain::DiagnosticRequest,
+        class: JobClass,
+    ) -> ScmFuture<'a, ()> {
+        self.call_on_repo(ScmMethod::DispatchDiagnostic, repo, class, |ctx| {
+            ctx.repo.diagnostics.push(request.clone());
+            Ok(())
+        })
+    }
+
     fn cancel_branch_runs<'a>(
         &'a self,
         repo: &'a RepoRef,

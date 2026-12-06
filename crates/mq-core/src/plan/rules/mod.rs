@@ -2,6 +2,7 @@
 //! gives at most one step.
 
 pub(super) mod bisection;
+pub(super) mod diagnostic;
 pub(super) mod formation;
 pub(super) mod intake;
 pub(super) mod readiness;

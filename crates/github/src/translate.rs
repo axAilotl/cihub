@@ -58,28 +58,32 @@ pub fn translate(event: &str, payload: &Value) -> Result<ScmDelivery, TranslateE
             },
             None => ScmEvent::Ignored,
         },
-        "check_run" => ScmEvent::CheckChanged {
-            repo_external_id: read.id("/repository/id")?,
-            sha: read.text("/check_run/head_sha")?,
-            branches: payload["check_run"]["check_suite"]["head_branch"]
-                .as_str()
-                .map(str::to_owned)
-                .into_iter()
-                .collect(),
-            check: CheckReport {
-                name: read.text("/check_run/name")?,
-                kind: CheckKind::Check,
-                status: check_run_status(&read.text("/check_run/status")?),
-                conclusion: payload["check_run"]["conclusion"]
+        "check_run" => {
+            let status = check_run_status(&read.text("/check_run/status")?);
+            ScmEvent::CheckChanged {
+                repo_external_id: read.id("/repository/id")?,
+                sha: read.text("/check_run/head_sha")?,
+                branches: payload["check_run"]["check_suite"]["head_branch"]
                     .as_str()
-                    .map(check_conclusion),
-                details_url: payload["check_run"]["details_url"]
-                    .as_str()
-                    .map(str::to_owned),
-                started_at: time_at(payload, "/check_run/started_at"),
-                completed_at: time_at(payload, "/check_run/completed_at"),
-            },
-        },
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect(),
+                check: CheckReport {
+                    name: read.text("/check_run/name")?,
+                    kind: CheckKind::Check,
+                    status,
+                    conclusion: completed_conclusion(
+                        status,
+                        payload["check_run"]["conclusion"].as_str(),
+                    ),
+                    details_url: payload["check_run"]["details_url"]
+                        .as_str()
+                        .map(str::to_owned),
+                    started_at: time_at(payload, "/check_run/started_at"),
+                    completed_at: time_at(payload, "/check_run/completed_at"),
+                },
+            }
+        }
         // GitHub sends no `check_run` when a runner takes a job; `check_run`
         // already reports its creation and its end, which other actions would
         // report twice.
@@ -154,6 +158,16 @@ pub(crate) fn check_run_status(status: &str) -> CheckStatus {
         "in_progress" => CheckStatus::InProgress,
         _ => CheckStatus::Queued,
     }
+}
+
+/// A check waiting for a slot has no terminal verdict.
+pub(crate) fn completed_conclusion(
+    status: CheckStatus,
+    conclusion: Option<&str>,
+) -> Option<CheckConclusion> {
+    (status == CheckStatus::Completed)
+        .then(|| conclusion.map(check_conclusion))
+        .flatten()
 }
 
 /// The conclusion of a check run, in either case. A conclusion that CIHub
@@ -561,6 +575,24 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn a_check_waiting_for_capacity_has_no_verdict() {
+        for state in ["requested", "queued", "waiting", "pending"] {
+            let payload = json!({
+                "repository": { "id": 7 },
+                "check_run": { "name": "ci", "head_sha": "abc", "status": state, "conclusion": "failure" },
+            });
+            let ScmEvent::CheckChanged { check, .. } = event("check_run", &payload) else {
+                panic!("not a check change");
+            };
+
+            assert_eq!(
+                (check.status, check.conclusion),
+                (CheckStatus::Queued, None)
+            );
+        }
     }
 
     #[test]

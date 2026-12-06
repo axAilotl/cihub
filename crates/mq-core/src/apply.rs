@@ -488,7 +488,33 @@ fn apply_fact(snapshot: &mut Snapshot, event: &Event) -> Outcome {
             snapshot.is_access_lost = is_access_lost;
             Outcome::Applied
         }
-        EventKind::ItemTransitioned { .. }
+        EventKind::DiagnosticReported { receipt } => {
+            let run_id = receipt.request.binding.run_id;
+            let Some(diagnostic) = snapshot.diagnostics.get_mut(&run_id) else {
+                return Outcome::Ignored;
+            };
+
+            if diagnostic.request != receipt.request
+                || diagnostic.receipt.is_some()
+                || event.occurred_at >= diagnostic.request.deadline
+                || snapshot
+                    .runs
+                    .get(&run_id)
+                    .is_none_or(|run| run.status != RunStatus::InProgress)
+            {
+                return Outcome::Ignored;
+            }
+
+            diagnostic.receipt = Some(Observed {
+                value: receipt.clone(),
+                fact_id: event.id,
+                observed_at: event.occurred_at,
+            });
+            Outcome::Applied
+        }
+        EventKind::DiagnosticRequested { .. }
+        | EventKind::BaseRegressionDetected { .. }
+        | EventKind::ItemTransitioned { .. }
         | EventKind::ItemReadinessChanged { .. }
         | EventKind::QueueRenumbered { .. }
         | EventKind::GroupFormed { .. }
@@ -887,6 +913,23 @@ fn apply_decision(snapshot: &mut Snapshot, event: &Event) -> Result<(), ApplyErr
 
             set_cause(snapshot, Subject::Run(*run_id), event);
         }
+        EventKind::DiagnosticRequested { request } => {
+            if matches!(request.action, cihub_domain::DiagnosticAction::Retry { .. }) {
+                snapshot.retried_items.insert(request.binding.item_id);
+            }
+            snapshot.diagnostics.insert(
+                request.binding.run_id,
+                crate::snapshot::Diagnostic {
+                    request: request.clone(),
+                    receipt: None,
+                },
+            );
+        }
+        EventKind::BaseRegressionDetected { request } => {
+            snapshot
+                .incident_bases
+                .insert(request.binding.base_sha.clone());
+        }
         EventKind::QueueTransitioned { from, to, reason } => {
             if snapshot.state != *from {
                 return Err(ApplyError::QueueStateMismatch {
@@ -1022,6 +1065,7 @@ fn evict(snapshot: &mut Snapshot) {
 
         for run_id in runs {
             snapshot.runs.remove(&run_id);
+            snapshot.diagnostics.remove(&run_id);
             snapshot.checks.remove(&run_id);
             snapshot.causes.remove(&Subject::Run(run_id));
         }
@@ -1041,6 +1085,7 @@ fn evict(snapshot: &mut Snapshot) {
         .collect();
 
     for item_id in finished_items {
+        snapshot.retried_items.remove(&item_id);
         snapshot.items.remove(&item_id);
         snapshot.causes.remove(&Subject::Item(item_id));
     }

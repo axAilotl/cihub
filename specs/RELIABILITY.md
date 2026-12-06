@@ -139,3 +139,7 @@ Code: `crates/platform/src/jobs.rs` (`JOBS_PER_CONNECTION`)
 
 - **REL-32** A connection has at most `JOBS_PER_CONNECTION` jobs running. A connection at its quota is left out
   before the claim, so that its backlog does not hide the jobs of the others.
+
+The scheduler enqueues `dispatch_diagnostic` at merge priority in the transaction that appends
+`diagnostic.requested`. The event ID identifies the job. Only its first lease may dispatch. Losing the worker
+before it records an acknowledgement consumes that attempt. A scheduled deadline resolves the missing receipt as red.

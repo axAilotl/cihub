@@ -46,6 +46,26 @@ pub(in crate::plan) fn run_conclusion(
                 })
                 .collect();
 
+            if s.diagnostics.contains_key(&run.id) || failing.len() == 1 {
+                match super::diagnostic::classify(s, settings, now, run, &failing) {
+                    super::diagnostic::Decision::Wait => return None,
+                    super::diagnostic::Decision::Act(step) => return Some(step),
+                    super::diagnostic::Decision::Red if failing.is_empty() => {
+                        let binding = &s.diagnostics.get(&run.id)?.request.binding;
+                        return Step::one(
+                            Some(binding.observation_id),
+                            run_to(
+                                run,
+                                RunStatus::Failed,
+                                Reason::TestRunRequiredStatusFailed,
+                                vec![binding.check.clone()],
+                            ),
+                        );
+                    }
+                    super::diagnostic::Decision::Red => {}
+                }
+            }
+
             if let Some(first) = failing.first() {
                 let names = failing.iter().map(|o| o.value.name.clone()).collect();
                 return Step::one(
@@ -217,6 +237,15 @@ pub(in crate::plan) fn optimistic(
                 .live_groups()
                 .filter(|g| matches!(g.state, GroupState::Testing | GroupState::PendingFailure))
                 .filter(|g| children(s, g).next().is_none())
+                .filter(|g| {
+                    let pending_diagnosis = settings.diagnostics_enabled()
+                        && g.item_ids.len() == 1
+                        && g.state == GroupState::PendingFailure;
+                    let diagnosed = s
+                        .latest_run(g.id)
+                        .is_some_and(|r| s.diagnostics.contains_key(&r.id));
+                    !(pending_diagnosis || diagnosed)
+                })
                 .find(proved)?;
 
             let reason = if group.state == GroupState::Testing {
@@ -396,7 +425,12 @@ pub(in crate::plan) fn pending_failure(
                 .failure_budget_retries
                 .value;
 
-            if run.attempt <= budget {
+            let classified_policy = settings.diagnostics_enabled()
+                && matches!(
+                    run.failure_reason,
+                    Some(Reason::TestRunRequiredStatusFailed | Reason::TestRunTimeout)
+                );
+            if run.attempt <= budget && !classified_policy && !s.diagnostics.contains_key(&run.id) {
                 let room = if group.kind == GroupKind::Bisection {
                     bisection_room(s, settings) > 0
                 } else {

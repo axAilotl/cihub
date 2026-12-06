@@ -195,3 +195,7 @@ Code: `crates/platform/src/installations.rs` (`run_sync_installation`), `crates/
   suspension restores no queue of a repository that the connection no longer lists.
 - **GH-41** A repository belongs to each connection that lists it. When it moves to another installation, it gets a
   new row in the organization of that installation; the old row and its queues keep their history.
+
+The diagnostic executor calls the repository dispatch endpoint with event type `cihub_diagnostic` and sends the
+immutable request in `client_payload.request`. An HTTP 204 acknowledges dispatch. The protected default-branch
+workflow reports its result separately using the receipt contract in `specs/CI.md`.

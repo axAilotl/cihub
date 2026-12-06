@@ -97,3 +97,7 @@ Code: `crates/platform/src/maintenance.rs` (`ENDED_JOB_RETENTION`, `EVENT_RETENT
 - **DATA-29** Each table is created by one migration, `migrations/<version>_create_<table>.up.sql`, whose comment
   gives the reason of the table when it is not obvious. The API types (`crates/api-types/src/lib.rs`) and the
   OpenAPI document (`schema/openapi/v1.json`) show what a client reads of them.
+
+Failure diagnostic requests, receipts and base incidents use the event log. New snapshots retain the current request
+and receipt by run, consumed runner retries by submission and notified base SHAs by queue. Absent fields deserialize
+as empty. A terminal group's diagnostic state is pruned with its runs. Incident history survives pruning and resume.

@@ -504,3 +504,40 @@ async fn pr_head(scm: &dyn Scm, repo: &RepoRef, number: u64) -> String {
         .unwrap()
         .head_sha
 }
+
+/// The repository accepts a bound diagnostic dispatch. Used separately from
+/// the ordinary contract because diagnostics require an opted-in workflow.
+///
+/// # Panics
+///
+/// The adapter rejects the dispatch.
+pub async fn diagnostic(scm: &dyn Scm, repo: &RepoRef) -> cihub_domain::DiagnosticRequest {
+    use cihub_domain::{
+        DiagnosticAction, DiagnosticRequest, EventId, FailureBinding, ItemId, RunId,
+    };
+    let request = DiagnosticRequest {
+        queue_id: cihub_domain::QueueId::from_ulid(4u128.into()),
+        slot: 1,
+        binding: FailureBinding {
+            run_id: RunId::from_ulid(1u128.into()),
+            item_id: ItemId::from_ulid(2u128.into()),
+            observation_id: EventId::from_ulid(3u128.into()),
+            candidate_branch: "candidate".into(),
+            submitted_head: "pr".into(),
+            base_sha: "base".into(),
+            test_sha: "candidate".into(),
+            check: "test".into(),
+            check_kind: CheckKind::Check,
+            details_url: None,
+            required_checks: vec!["test".into()],
+        },
+        action: DiagnosticAction::Inspect,
+        attempt: 1,
+        deadline: time::OffsetDateTime::UNIX_EPOCH + time::Duration::minutes(10),
+    };
+
+    scm.dispatch_diagnostic(repo, &request, JobClass::Merge)
+        .await
+        .unwrap();
+    request
+}

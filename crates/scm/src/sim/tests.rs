@@ -48,6 +48,8 @@ async fn the_simulator_passes_the_contract() {
     crate::contract::run(&sim, &repo, &fixture).await;
     crate::contract::members(&sim, &repo, &fixture).await;
     crate::contract::install_page(&sim).await;
+    let request = crate::contract::diagnostic(&sim, &repo).await;
+    assert_eq!(sim.diagnostics(&repo), [request]);
 }
 
 #[test]

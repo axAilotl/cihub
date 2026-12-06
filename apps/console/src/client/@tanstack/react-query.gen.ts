@@ -3,8 +3,8 @@
 import { queryOptions, type UseMutationOptions } from '@tanstack/react-query';
 
 import { client } from '../client.gen';
-import { approveDeviceCode, cancel, deleteUserSession, denyDeviceCode, getDeviceSession, getHealth, getInstance, getOrg, getPr, getQueue, getRepo, getRun, getUser, graph, listAudit, listEvents, listOrgPrs, listOrgQueues, listRepoPrs, listRepoQueues, listRepos, listUserOrgs, type Options, restart, startDeviceSignIn, submit, syncQueue, syncRepo, syncUser, updateQueue } from '../sdk.gen';
-import type { ApproveDeviceCodeData, ApproveDeviceCodeError, ApproveDeviceCodeResponse, CancelData, CancelError, DeleteUserSessionData, DeleteUserSessionError, DeleteUserSessionResponse, DenyDeviceCodeData, DenyDeviceCodeError, DenyDeviceCodeResponse, GetDeviceSessionData, GetDeviceSessionError, GetDeviceSessionResponse, GetHealthData, GetHealthError, GetHealthResponse, GetInstanceData, GetInstanceError, GetInstanceResponse, GetOrgData, GetOrgError, GetOrgResponse, GetPrData, GetPrError, GetPrResponse, GetQueueData, GetQueueError, GetQueueResponse, GetRepoData, GetRepoError, GetRepoResponse, GetRunData, GetRunError, GetRunResponse, GetUserData, GetUserError, GetUserResponse, GraphData, GraphError, GraphResponse, ListAuditData, ListAuditError, ListAuditResponse, ListEventsData, ListEventsError, ListEventsResponse, ListOrgPrsData, ListOrgPrsError, ListOrgPrsResponse, ListOrgQueuesData, ListOrgQueuesError, ListOrgQueuesResponse, ListRepoPrsData, ListRepoPrsError, ListRepoPrsResponse, ListRepoQueuesData, ListRepoQueuesError, ListRepoQueuesResponse, ListReposData, ListReposError, ListReposResponse, ListUserOrgsData, ListUserOrgsError, ListUserOrgsResponse, RestartData, RestartError, StartDeviceSignInData, StartDeviceSignInError, StartDeviceSignInResponse, SubmitData, SubmitError, SyncQueueData, SyncQueueError, SyncRepoData, SyncRepoError, SyncUserData, SyncUserError, UpdateQueueData, UpdateQueueError } from '../types.gen';
+import { approveDeviceCode, cancel, deleteUserSession, denyDeviceCode, getDeviceSession, getHealth, getInstance, getOrg, getPr, getQueue, getRepo, getRun, getUser, graph, listAudit, listEvents, listOrgPrs, listOrgQueues, listRepoPrs, listRepoQueues, listRepos, listUserOrgs, type Options, reportDiagnostic, restart, startDeviceSignIn, submit, syncQueue, syncRepo, syncUser, updateQueue } from '../sdk.gen';
+import type { ApproveDeviceCodeData, ApproveDeviceCodeError, ApproveDeviceCodeResponse, CancelData, CancelError, DeleteUserSessionData, DeleteUserSessionError, DeleteUserSessionResponse, DenyDeviceCodeData, DenyDeviceCodeError, DenyDeviceCodeResponse, GetDeviceSessionData, GetDeviceSessionError, GetDeviceSessionResponse, GetHealthData, GetHealthError, GetHealthResponse, GetInstanceData, GetInstanceError, GetInstanceResponse, GetOrgData, GetOrgError, GetOrgResponse, GetPrData, GetPrError, GetPrResponse, GetQueueData, GetQueueError, GetQueueResponse, GetRepoData, GetRepoError, GetRepoResponse, GetRunData, GetRunError, GetRunResponse, GetUserData, GetUserError, GetUserResponse, GraphData, GraphError, GraphResponse, ListAuditData, ListAuditError, ListAuditResponse, ListEventsData, ListEventsError, ListEventsResponse, ListOrgPrsData, ListOrgPrsError, ListOrgPrsResponse, ListOrgQueuesData, ListOrgQueuesError, ListOrgQueuesResponse, ListRepoPrsData, ListRepoPrsError, ListRepoPrsResponse, ListRepoQueuesData, ListRepoQueuesError, ListRepoQueuesResponse, ListReposData, ListReposError, ListReposResponse, ListUserOrgsData, ListUserOrgsError, ListUserOrgsResponse, ReportDiagnosticData, ReportDiagnosticError, RestartData, RestartError, StartDeviceSignInData, StartDeviceSignInError, StartDeviceSignInResponse, SubmitData, SubmitError, SyncQueueData, SyncQueueError, SyncRepoData, SyncRepoError, SyncUserData, SyncUserError, UpdateQueueData, UpdateQueueError } from '../types.gen';
 
 /**
  * Start a sign-in of the command line
@@ -596,6 +596,29 @@ export const getRunOptions = (options: Options<GetRunData>) => queryOptions<GetR
     },
     queryKey: getRunQueryKey(options)
 });
+
+/**
+ * Submit the receipt of a trusted diagnostic workflow
+ *
+ * The queue pins the public ID of the trusted workflow token. The scheduler accepts
+ * only the first receipt matching the entire outstanding request. See
+ * specs/CI.md for the diagnostic request and receipt contract.
+ *
+ * **Scope**: `queues:read`, for an API token, or for the role of the user of a session or their permission on the repository of the route.
+ */
+export const reportDiagnosticMutation = (options?: Partial<Options<ReportDiagnosticData>>): UseMutationOptions<unknown, ReportDiagnosticError, Options<ReportDiagnosticData>> => {
+    const mutationOptions: UseMutationOptions<unknown, ReportDiagnosticError, Options<ReportDiagnosticData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await reportDiagnostic({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
 
 /**
  * Sync the setup of a repository

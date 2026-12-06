@@ -125,6 +125,7 @@ macro_rules! closed_enum {
 
 mod branch;
 mod check;
+mod diagnostic;
 mod event;
 mod group;
 mod id;
@@ -142,6 +143,9 @@ mod transition;
 pub use branch::{run_of_test_branch, temp_branch, test_branch};
 pub use check::{
     AwaitedCheckStatus, CheckConclusion, CheckKind, CheckObservation, CheckReport, CheckStatus,
+};
+pub use diagnostic::{
+    DiagnosticAction, DiagnosticOutcome, DiagnosticReceipt, DiagnosticRequest, FailureBinding,
 };
 pub use event::{Actor, ActorKind, Event, EventKind, EventType, Subjects};
 pub use group::{GroupKind, GroupState, TestGroup};

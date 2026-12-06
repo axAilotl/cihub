@@ -160,6 +160,14 @@ pub trait RepoCalls: Send + Sync {
         class: JobClass,
     ) -> ScmFuture<'a, ()>;
 
+    /// Dispatches one request to the repository-controlled diagnostic workflow.
+    fn dispatch_diagnostic<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        request: &'a cihub_domain::DiagnosticRequest,
+        class: JobClass,
+    ) -> ScmFuture<'a, ()>;
+
     /// Cancels active CI runs on `branch`; idempotent when no run is active.
     fn cancel_branch_runs<'a>(
         &'a self,

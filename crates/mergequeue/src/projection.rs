@@ -325,8 +325,10 @@ pub(crate) async fn project(
             .execute(&mut *conn)
             .await?;
         }
-        // The other facts change only the observed state.
-        EventKind::ItemSubmitted { .. }
+        EventKind::DiagnosticRequested { .. }
+        | EventKind::DiagnosticReported { .. }
+        | EventKind::BaseRegressionDetected { .. }
+        | EventKind::ItemSubmitted { .. }
         | EventKind::ItemCancelRequested { .. }
         | EventKind::ItemRestartRequested { .. }
         | EventKind::TargetsReceived { .. }

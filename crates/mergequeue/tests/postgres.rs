@@ -8181,6 +8181,15 @@ async fn read_target_skips_giving_fact_when_a_merge_starts_during_branch_head(po
         ) -> cihub_scm::ScmFuture<'a, ()> {
             self.inner.delete_branch(repo, branch, class)
         }
+        fn dispatch_diagnostic<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            request: &'a cihub_domain::DiagnosticRequest,
+            class: JobClass,
+        ) -> cihub_scm::ScmFuture<'a, ()> {
+            self.inner.dispatch_diagnostic(repo, request, class)
+        }
+
         fn cancel_branch_runs<'a>(
             &'a self,
             repo: &'a RepoRef,
@@ -8733,5 +8742,100 @@ async fn cleanup_cancels_ci_runs_best_effort_and_skips_succeeded(pool: PgPool) {
         2,
         "succeeded run must not make a cancel_branch_runs call"
     );
+    q.stop().await;
+}
+
+/// Exercises the protected receipt route, dispatch worker, incident outbox
+/// and projections together using the simulated repository workflow.
+#[sqlx::test(migrator = "cihub_store::MIGRATOR")]
+async fn one_authenticated_base_replay_pauses_the_queue(pool: PgPool) {
+    use cihub_domain::{DiagnosticAction, DiagnosticOutcome, DiagnosticReceipt};
+
+    let mut q = SimQueue::new(pool.clone()).await;
+    let reporter = ApiTokenId::from_ulid(Ulid(40));
+    let config = format!(
+        "{TEST_PATH}    base_replay_attempts: 1\n    diagnostic_reporter_token_id: {reporter}\n"
+    );
+    let main = target_repo(&q.sim, &[(".cihub.yaml", &config)]);
+    q.deliver().await;
+    q.settle().await;
+
+    let (addr, token) = q.serve_api().await;
+    submit_new_pr(&q.sim, &main, 1);
+    q.deliver().await;
+    q.settle().await;
+    end_run(&mut q, false).await;
+
+    let jobs = q.sim.diagnostics(&repo());
+    assert_eq!(jobs.len(), 1);
+    let inspect = jobs[0].clone();
+    assert_eq!(inspect.action, DiagnosticAction::Inspect);
+    let path = format!(
+        "/orgs/acme/repos/app/runs/{}/diagnostic",
+        inspect.binding.run_id
+    );
+    let assertion = DiagnosticOutcome::Assertion {
+        selection: "one".into(),
+        fingerprint: "a".repeat(64),
+    };
+    let receipt = DiagnosticReceipt {
+        executed_sha: inspect.binding.test_sha.clone(),
+        runner_id: "11".into(),
+        request: inspect,
+        outcome: assertion.clone(),
+    };
+    let body = serde_json::to_value(receipt).unwrap();
+    let (_, other) = cihub_platform::create_token(&pool, "acme", web_clock())
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &addr,
+            other.expose_secret(),
+            "POST",
+            &path,
+            Some(body.clone())
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(call(&addr, &token, "POST", &path, Some(body)).await.0, 202);
+    q.settle().await;
+
+    let jobs = q.sim.diagnostics(&repo());
+    assert_eq!(jobs.len(), 2);
+    let replay = jobs[1].clone();
+    assert!(matches!(replay.action, DiagnosticAction::Replay { .. }));
+    assert_eq!(replay.binding.base_sha, main);
+    let body = serde_json::json!(DiagnosticReceipt {
+        executed_sha: main,
+        runner_id: "22".into(),
+        request: replay,
+        outcome: assertion,
+    });
+    for _ in 0..2 {
+        assert_eq!(
+            call(&addr, &token, "POST", &path, Some(body.clone()))
+                .await
+                .0,
+            202
+        );
+        q.settle().await;
+    }
+
+    let mut tx = begin_system(&pool).await.unwrap();
+    let log = QueueLog::load(&mut tx, queue()).await.unwrap();
+    assert_eq!(log.snapshot.state, cihub_domain::QueueState::Paused);
+    assert_eq!(log.snapshot.queue_order()[0].state, ItemState::Pending);
+    let incidents: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE queue_id = $1 AND type = 'base.regression_detected'",
+    )
+    .bind(queue().to_string())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(incidents, 1);
+    tx.commit().await.unwrap();
     q.stop().await;
 }

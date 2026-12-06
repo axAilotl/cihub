@@ -12,6 +12,7 @@ mod assembly;
 mod command;
 mod conditions_status;
 mod config;
+mod diagnostic;
 mod jobs;
 mod log;
 mod merge;
@@ -159,6 +160,7 @@ pub fn module(
     Module {
         api: api::api(pool.clone(), clock.clone(), Arc::clone(&scm)),
         executors: Box::new(move |executors| {
+            register!(executors, scm, diagnostic::DISPATCH, diagnostic::dispatch);
             register!(executors, scm, REFRESH_PRS, jobs::refresh);
             register!(executors, scm, SUBMIT_PR, jobs::submit_pr);
             register!(executors, scm, ASSEMBLE_TEST_BRANCH, assembly::assemble_run);

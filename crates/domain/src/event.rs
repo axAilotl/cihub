@@ -234,6 +234,24 @@ pub enum EventKind {
         /// Why the item cannot enter the queue yet; empty when it can.
         block_reasons: Vec<BlockReason>,
     },
+    /// Decision: the queue requests one bounded diagnostic execution.
+    #[serde(rename = "diagnostic.requested")]
+    DiagnosticRequested {
+        /// The correlated diagnostic evidence.
+        request: crate::DiagnosticRequest,
+    },
+    /// Fact: a trusted workflow returned its receipt.
+    #[serde(rename = "diagnostic.reported")]
+    DiagnosticReported {
+        /// The correlated diagnostic evidence.
+        receipt: crate::DiagnosticReceipt,
+    },
+    /// Decision: the first confirmed incident on this base in this queue.
+    #[serde(rename = "base.regression_detected")]
+    BaseRegressionDetected {
+        /// The correlated diagnostic evidence.
+        request: crate::DiagnosticRequest,
+    },
     /// Decision: new positions after the interval ran out or an `urgent`
     /// preemption.
     #[serde(rename = "queue.renumbered")]
@@ -406,6 +424,18 @@ closed_enum! {
         #[serde(rename = "queue.window_changed")]
         #[strum(serialize = "queue.window_changed")]
         QueueWindowChanged,
+        /// Decision: the queue requests one bounded diagnostic execution.
+        #[serde(rename = "diagnostic.requested")]
+        #[strum(serialize = "diagnostic.requested")]
+        DiagnosticRequested,
+        /// Fact: a trusted workflow returned its receipt.
+        #[serde(rename = "diagnostic.reported")]
+        #[strum(serialize = "diagnostic.reported")]
+        DiagnosticReported,
+        /// Decision: the first confirmed incident on this base in this queue.
+        #[serde(rename = "base.regression_detected")]
+        #[strum(serialize = "base.regression_detected")]
+        BaseRegressionDetected,
     }
 }
 
@@ -417,6 +447,8 @@ impl EventType {
             self,
             Self::ItemTransitioned
                 | Self::ItemReadinessChanged
+                | Self::DiagnosticRequested
+                | Self::BaseRegressionDetected
                 | Self::QueueRenumbered
                 | Self::GroupFormed
                 | Self::GroupTransitioned
@@ -452,6 +484,16 @@ impl EventKind {
             Self::GroupFormed { group_id, .. } | Self::GroupTransitioned { group_id, .. } => {
                 (None, Some(*group_id), None)
             }
+            Self::DiagnosticRequested { request } | Self::BaseRegressionDetected { request } => (
+                Some(request.binding.item_id),
+                None,
+                Some(request.binding.run_id),
+            ),
+            Self::DiagnosticReported { receipt } => (
+                Some(receipt.request.binding.item_id),
+                None,
+                Some(receipt.request.binding.run_id),
+            ),
             Self::RunTransitioned {
                 run_id, group_id, ..
             } => (None, Some(*group_id), Some(*run_id)),
@@ -480,6 +522,9 @@ impl EventKind {
     /// The type of the event, as `events.type` stores it.
     pub const fn event_type(&self) -> EventType {
         match self {
+            Self::DiagnosticRequested { .. } => EventType::DiagnosticRequested,
+            Self::DiagnosticReported { .. } => EventType::DiagnosticReported,
+            Self::BaseRegressionDetected { .. } => EventType::BaseRegressionDetected,
             Self::ItemSubmitted { .. } => EventType::ItemSubmitted,
             Self::ItemCancelRequested { .. } => EventType::ItemCancelRequested,
             Self::ItemRestartRequested { .. } => EventType::ItemRestartRequested,
@@ -622,9 +667,12 @@ mod tests {
     }
 
     #[test]
-    fn eight_types_are_decisions() {
+    fn dispatch_and_incident_are_decisions_and_the_receipt_is_a_fact() {
         let decisions: Vec<_> = EventType::iter().filter(|t| t.is_decision()).collect();
-        assert_eq!(decisions.len(), 8);
+        assert_eq!(decisions.len(), 10);
+        assert!(decisions.contains(&EventType::DiagnosticRequested));
+        assert!(decisions.contains(&EventType::BaseRegressionDetected));
+        assert!(!EventType::DiagnosticReported.is_decision());
         assert!(!EventType::PrObserved.is_decision());
     }
 
